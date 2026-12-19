@@ -94,6 +94,7 @@ pub(crate) fn record(
     #[cfg(test)]
     {
         cache.formats_created += 1;
+        crate::fast::text_format_cache_bench::note_format_created();
     }
     let key = FormatKey::from_parts(key.0, key.1, key.2, key.3);
     if cache.formats.len() >= MAX_FORMATS && !cache.formats.contains_key(&key) {

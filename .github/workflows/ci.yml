@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, try-pr02]
   pull_request:
 
 concurrency:
@@ -20,10 +20,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ github.ref == 'refs/heads/try-pr02' && fromJSON('["windows-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.ref == 'refs/heads/try-pr02' && 0 || 1 }}
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -77,6 +79,59 @@ jobs:
       - name: Test scroll layers on Direct3D
         if: runner.os == 'Windows'
         run: cargo test -p gpui_renderer_d3d11 --features test-support fast::layers -- --nocapture
+
+      - name: Test DirectWrite text shaping and format cache
+        if: github.ref == 'refs/heads/try-pr02' && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p gpui_platform_windows direct_write::tests -- --nocapture
+          cargo test -p gpui_platform_windows fast::text_format_cache::tests -- --nocapture
+          cargo test -p gpui_platform --test text_system -- --nocapture
+          # Informational: CI does not enforce rustfmt on this crate.
+          rustfmt --edition 2024 --check crates/gpui_platform_windows/src/fast/text_format_cache.rs || true
+
+      - name: Build and run DirectWrite shaping benchmark (branch vs 3e9d178)
+        if: github.ref == 'refs/heads/try-pr02' && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pr02-bench
+          branch_exe=$(cargo test --release -p gpui_platform_windows --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null and .target.name == "gpui_platform_windows") | .executable' | head -1)
+          cp "$branch_exe" pr02-bench/dwrite-bench-branch.exe
+          echo "=== branch ($GITHUB_SHA) ==="
+          ./pr02-bench/dwrite-bench-branch.exe fast::text_format_cache_bench::dwrite_layout_line_bench --exact --ignored --nocapture
+
+          git switch --detach 3e9d178
+          git show "$GITHUB_SHA:crates/gpui_platform_windows/src/fast/text_format_cache_bench.rs" \
+            > crates/gpui_platform_windows/src/fast/text_format_cache_bench.rs
+          printf '\n#[cfg(test)]\npub(crate) mod text_format_cache_bench;\n' \
+            >> crates/gpui_platform_windows/src/fast/mod.rs
+          perl -0777 -i -e '
+            local $/;
+            my $s = <>;
+            my $n = ($s =~ s{(format\.SetWordWrapping\(DWRITE_WORD_WRAPPING_NO_WRAP\)\?;\r?\n[ \t]*\}\r?\n)}{$1                #[cfg(test)]\n                crate::fast::text_format_cache_bench::note_format_created();\n}g);
+            die "expected exactly 1 anchor match, got $n" unless $n == 1;
+            print $s;
+          ' crates/gpui_platform_windows/src/direct_write.rs
+          base_exe=$(cargo test --release -p gpui_platform_windows --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null and .target.name == "gpui_platform_windows") | .executable' | head -1)
+          cp "$base_exe" pr02-bench/dwrite-bench-base-3e9d178.exe
+          echo "=== base (3e9d178) ==="
+          ./pr02-bench/dwrite-bench-base-3e9d178.exe fast::text_format_cache_bench::dwrite_layout_line_bench --exact --ignored --nocapture
+
+          git checkout -- crates/gpui_platform_windows/src/direct_write.rs crates/gpui_platform_windows/src/fast/mod.rs
+          rm -f crates/gpui_platform_windows/src/fast/text_format_cache_bench.rs
+          git switch --detach "$GITHUB_SHA"
+
+      - name: Upload DirectWrite shaping benchmark executables
+        if: github.ref == 'refs/heads/try-pr02' && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dwrite-format-cache-bench
+          path: pr02-bench/
+          retention-days: 3
 
       - name: Verify scroll layers during scrolling and dragging
         if: runner.os == 'Linux'
