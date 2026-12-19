@@ -79,8 +79,8 @@ pub(crate) struct FontInfo {
 }
 
 pub(crate) struct DirectWriteTextSystem {
-    components: DirectWriteComponents,
-    state: RwLock<DirectWriteState>,
+    pub(crate) components: DirectWriteComponents,
+    pub(crate) state: RwLock<DirectWriteState>,
 }
 
 pub(crate) struct DirectWriteComponents {
@@ -106,15 +106,16 @@ impl Drop for DirectWriteComponents {
 pub(crate) struct DirectWriteState {
     pub(crate) system_font_collection: IDWriteFontCollection1,
     pub(crate) custom_font_collection: IDWriteFontCollection1,
-    fonts: Vec<FontInfo>,
+    pub(crate) fonts: Vec<FontInfo>,
     font_to_font_id: FxHashMap<Font, FontId>,
-    font_info_cache: FxHashMap<usize, FontId>,
-    tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
+    pub(crate) font_info_cache: FxHashMap<usize, FontId>,
+    pub(crate) tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+    pub(crate) fast_format_cache: crate::fast::text_format_cache::TextFormatCache,
 }
 
 impl DirectWriteTextSystem {
@@ -171,6 +172,7 @@ impl DirectWriteTextSystem {
                 run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
                 missing_glyph_sink: None,
+                fast_format_cache: crate::fast::text_format_cache::TextFormatCache::new(),
             }),
         })
     }
@@ -234,6 +236,11 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        if let Some(layout) =
+            crate::fast::text_format_cache::layout_line(self, text, font_size, runs)
+        {
+            return layout;
+        }
         let mut state = self.state.write();
         let layout = state
             .layout_line(&self.components, text, font_size, runs)
@@ -262,7 +269,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 impl DirectWriteState {
     /// Reports the graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite
     /// shapes once no font in the fallback chain covers a character.
-    fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
+    pub(crate) fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
         let Some(sink) = &self.missing_glyph_sink else {
             return;
         };
@@ -330,6 +337,7 @@ impl DirectWriteState {
             .is_some();
             if font_collection_updated && let Some(collection) = collection {
                 self.system_font_collection = collection;
+                crate::fast::text_format_cache::clear(&mut self.fast_format_cache);
             }
             font_id = select_font(self, font);
         };
@@ -372,6 +380,7 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        crate::fast::text_format_cache::clear(&mut self.fast_format_cache);
 
         Ok(())
     }
@@ -537,7 +546,7 @@ impl DirectWriteState {
         None
     }
 
-    fn layout_line(
+    pub(crate) fn layout_line(
         &mut self,
         components: &DirectWriteComponents,
         text: &str,
@@ -682,6 +691,11 @@ impl DirectWriteState {
                     format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
                     format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 }
+                crate::fast::text_format_cache::record(
+                    &mut self.fast_format_cache,
+                    (first_run.font_id, font_size, tab_interval, right_to_left),
+                    &format,
+                );
 
                 // A right-to-left paragraph starts at the layout's right edge, so an infinite
                 // width would put it at infinity. It doesn't wrap, so start with no width and set
@@ -788,7 +802,7 @@ impl DirectWriteState {
         }
     }
 
-    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+    pub(crate) fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         unsafe {
             let font_info = &self.fonts[font_id.0];
             let mut metrics = std::mem::zeroed();
@@ -1715,7 +1729,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
 ///
 /// When `ptr` is non-null, the caller must guarantee that it points to a valid
 /// array of at least `len` elements that outlives the returned slice.
-unsafe fn slice_from_nullable<'a, T>(
+pub(crate) unsafe fn slice_from_nullable<'a, T>(
     ptr: *const T,
     len: usize,
     null_error_message: &str,
@@ -1733,14 +1747,14 @@ unsafe fn slice_from_nullable<'a, T>(
 /// Maps UTF-16 offsets to UTF-8 byte offsets in any order, since right-to-left
 /// glyph runs visit their clusters in descending text order.
 #[derive(Default)]
-struct StringIndexConverter {
+pub(crate) struct StringIndexConverter {
     /// Empty for ASCII text, where UTF-16 and UTF-8 offsets are equal.
     utf16_to_utf8: Vec<usize>,
     len: usize,
 }
 
 impl StringIndexConverter {
-    fn reset(&mut self, text: &str) {
+    pub(crate) fn reset(&mut self, text: &str) {
         self.len = text.len();
         self.utf16_to_utf8.clear();
         if text.is_ascii() {
@@ -1753,7 +1767,7 @@ impl StringIndexConverter {
         }
     }
 
-    fn utf8_ix_for_utf16_ix(&self, utf16_ix: usize) -> usize {
+    pub(crate) fn utf8_ix_for_utf16_ix(&self, utf16_ix: usize) -> usize {
         if self.utf16_to_utf8.is_empty() {
             return utf16_ix.min(self.len);
         }
@@ -1767,7 +1781,7 @@ impl StringIndexConverter {
 /// Returns the UTF-16 offset, relative to the run, of the cluster each glyph
 /// belongs to. Unlike walking the cluster map forwards, this also handles
 /// right-to-left runs, where cluster glyph indices descend.
-fn glyph_utf16_start_indices<'a>(
+pub(crate) fn glyph_utf16_start_indices<'a>(
     cluster_map: &[u16],
     glyph_count: usize,
     glyph_utf16_starts: &'a mut Vec<usize>,
@@ -2096,7 +2110,7 @@ fn font_table(font_face: &IDWriteFontFace3, tag: [u8; 4]) -> Option<Vec<u8>> {
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
-fn is_line_separator(character: char) -> bool {
+pub(crate) fn is_line_separator(character: char) -> bool {
     matches!(character, '\u{2028}' | '\u{2029}')
 }
 
