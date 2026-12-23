@@ -761,7 +761,7 @@ mod tests {
             let contexts: Vec<String> = window
                 .context_stack()
                 .into_iter()
-                .flat_map(|ctx| ctx.primary().map(|s| s.to_string()))
+                .flat_map(|ctx| ctx.primary().map(|s| s.key.to_string()))
                 .collect();
             assert!(contexts.iter().any(|c| c == "RightPane"));
             assert!(!contexts.iter().any(|c| c == "LeftPane"));

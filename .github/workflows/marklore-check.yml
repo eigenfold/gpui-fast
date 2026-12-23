@@ -22,8 +22,8 @@ env:
 
 jobs:
   windows:
-    name: Check and test (windows-2022)
-    runs-on: windows-2022
+    name: Check and test (windows-latest)
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

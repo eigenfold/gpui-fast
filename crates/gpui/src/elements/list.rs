@@ -4640,7 +4640,7 @@ mod test {
     #[gpui::test]
     fn test_live_resize_invalidates_once_in_first_final_prepaint(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
-        let state = ListState::new(20, ListAlignment::Top, px(0.)).measure_all();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
         state.0.borrow_mut().fast_measure.budget = std::time::Duration::ZERO;
         let renders = Rc::new(Cell::new(0usize));
         let draw_at = |w: f32, state: &ListState, renders: &Rc<Cell<usize>>, cx: &mut VisualTestContext| {
@@ -4697,7 +4697,7 @@ mod test {
     #[gpui::test]
     fn test_laid_out_item_range_bounds_tall_list(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
-        let state = ListState::new(20_000, ListAlignment::Top, px(20.));
+        let state = ListState::new(20_000, crate::ListAlignment::Top, px(20.));
         draw_list(
             &state,
             100.,
@@ -4714,7 +4714,7 @@ mod test {
         let cx = cx.add_empty_window();
 
         // Large list (> 256) with height hints: no offscreen idle measurement churn.
-        let large = ListState::new(300, ListAlignment::Top, px(0.))
+        let large = ListState::new(300, crate::ListAlignment::Top, px(0.))
             .measure_in_idle_frames()
             .with_item_height_hints(std::iter::repeat_n(px(20.), 300));
         let renders = Rc::new(Cell::new(0usize));
@@ -4735,7 +4735,7 @@ mod test {
         assert!(large.0.borrow().fast_measure.idle_next.is_none());
 
         // Small list (<= 256) with height hints: still refines unrendered items to exact heights.
-        let small = ListState::new(12, ListAlignment::Top, px(0.))
+        let small = ListState::new(12, crate::ListAlignment::Top, px(0.))
             .measure_in_idle_frames()
             .with_item_height_hints(std::iter::repeat_n(px(20.), 12));
         small.0.borrow_mut().fast_measure.budget = std::time::Duration::from_secs(1);
@@ -4754,7 +4754,7 @@ mod test {
         cx: &mut TestAppContext,
     ) {
         let cx = cx.add_empty_window();
-        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let state = ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
         draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
         assert_eq!(state.laid_out_item_range(), 0..5);
 

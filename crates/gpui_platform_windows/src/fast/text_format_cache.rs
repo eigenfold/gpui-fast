@@ -26,7 +26,7 @@ use crate::direct_write::{
 const MAX_FORMATS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct FormatKey {
+pub(crate) struct FormatKey {
     font_id: FontId,
     font_size_bits: u32,
     tab_interval_bits: Option<u32>,

@@ -13482,7 +13482,7 @@ mod inspector_tests {
 
         let drain_ready = |cx: &TestAppContext| {
             for _ in 0..256 {
-                if !cx.background_executor().tick() {
+                if !cx.executor().tick() {
                     break;
                 }
             }
@@ -13507,7 +13507,7 @@ mod inspector_tests {
         assert_eq!((count, frames.as_slice(), timer_armed), (1, &[0][..], true));
 
         // Advancing the clock fires the per-delay timer and swaps the tile with 0 view renders.
-        cx.background_executor().advance_clock(Duration::from_millis(105));
+        cx.executor().advance_clock(Duration::from_millis(105));
         drain_ready(cx);
         assert_eq!(renders.load(Ordering::Relaxed), initial_renders);
         let (_, frames, _, timer_armed) = window
@@ -13521,7 +13521,7 @@ mod inspector_tests {
             .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
             .unwrap();
         assert!(!timer_armed);
-        cx.background_executor().advance_clock(Duration::from_millis(250));
+        cx.executor().advance_clock(Duration::from_millis(250));
         drain_ready(cx);
         let (_, frames, _, _) = window
             .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
@@ -13537,7 +13537,7 @@ mod inspector_tests {
         assert_eq!((frames.as_slice(), timer_armed), (&[0][..], true));
 
         // Reduced motion stops animation on frame 0 and cancels the timer immediately.
-        cx.background_executor().advance_clock(Duration::from_millis(105));
+        cx.executor().advance_clock(Duration::from_millis(105));
         drain_ready(cx);
         let (_, frames, _, timer_armed) = window
             .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
@@ -13565,7 +13565,7 @@ mod inspector_tests {
                 assert!(!window.has_image_atlas_entry(&view.data));
             })
             .unwrap();
-        cx.background_executor().advance_clock(Duration::from_millis(250));
+        cx.executor().advance_clock(Duration::from_millis(250));
         drain_ready(cx);
         window
             .update(cx, |view, window, cx| {
@@ -13626,7 +13626,7 @@ mod inspector_tests {
 
         let drain_ready = |cx: &TestAppContext| {
             for _ in 0..256 {
-                if !cx.background_executor().tick() {
+                if !cx.executor().tick() {
                     break;
                 }
             }
@@ -13649,7 +13649,7 @@ mod inspector_tests {
             .unwrap();
         assert_eq!((count, frames.as_slice(), timer_armed), (1, &[0][..], true));
 
-        cx.background_executor().advance_clock(Duration::from_millis(105));
+        cx.executor().advance_clock(Duration::from_millis(105));
         drain_ready(cx);
         let (_, frames, _, timer_armed) = window
             .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
