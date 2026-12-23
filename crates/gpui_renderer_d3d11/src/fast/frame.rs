@@ -522,23 +522,43 @@ fn set_depth_range(
 /// The platform's text rendering preferences. zed#67885 made them a renderer
 /// field; the scenes this module draws outside a renderer's own `pre_draw`
 /// (rounded clip content, layer tiles) read the latest ones from here. They
-/// are the same for every window of a platform.
+/// are the same for every window of a platform, but not for tests, which run
+/// in parallel in one process and create renderers with preferences of their
+/// own: there each thread has its own.
+#[cfg(not(test))]
 static FONT_PARAMS: parking_lot::RwLock<crate::FontRenderingParams> =
-    parking_lot::RwLock::new(crate::FontRenderingParams {
-        gamma_ratios: [0.0; 4],
-        grayscale_enhanced_contrast: 0.0,
-        subpixel_enhanced_contrast: 0.0,
-        is_bgr: false,
-    });
+    parking_lot::RwLock::new(NO_FONT_PARAMS);
+#[cfg(test)]
+thread_local! {
+    static FONT_PARAMS: std::cell::Cell<crate::FontRenderingParams> =
+        const { std::cell::Cell::new(NO_FONT_PARAMS) };
+}
+
+/// [`FONT_PARAMS`] before a renderer is created.
+const NO_FONT_PARAMS: crate::FontRenderingParams = crate::FontRenderingParams {
+    gamma_ratios: [0.0; 4],
+    grayscale_enhanced_contrast: 0.0,
+    subpixel_enhanced_contrast: 0.0,
+    is_bgr: false,
+};
 
 /// Records the text rendering preferences a renderer was created with.
 pub(crate) fn set_font_params(params: crate::FontRenderingParams) {
-    *FONT_PARAMS.write() = params;
+    #[cfg(not(test))]
+    {
+        *FONT_PARAMS.write() = params;
+    }
+    #[cfg(test)]
+    FONT_PARAMS.set(params);
 }
 
 /// The latest text rendering preferences, see [`FONT_PARAMS`].
 pub(crate) fn font_params() -> crate::FontRenderingParams {
-    *FONT_PARAMS.read()
+    #[cfg(not(test))]
+    let params = *FONT_PARAMS.read();
+    #[cfg(test)]
+    let params = FONT_PARAMS.get();
+    params
 }
 
 /// The globals a scene's draws read: the frame's, with `depth_scale`, and

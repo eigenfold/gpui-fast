@@ -295,8 +295,8 @@ fn lookahead_candidates(state: &StateInner, bounds: Bounds<Pixels>) -> Vec<usize
     below
 }
 
-/// marklore: whether any unmeasured items remain in the `1.0vp` lookahead
-/// window around the viewport and idle lookahead is active.
+/// marklore: whether any unmeasured items remain within
+/// `IDLE_LOOKAHEAD_VIEWPORTS` of the viewport and idle lookahead is active.
 pub(crate) fn has_idle_lookahead(state: &StateInner) -> bool {
     let m = &state.fast_measure;
     if !m.idle_on || m.idle_paused || m.live_resize || m.next.is_some() {

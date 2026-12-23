@@ -11572,14 +11572,20 @@ mod tests {
             }
         });
 
+        let (a, b) = window
+            .read_with(cx, |this, _| (this.a.clone(), this.b.clone()))
+            .unwrap();
+
+        // Drawing renders the root view, so it must not be borrowed here, as
+        // `WindowHandle::update` borrows it.
+        let window = AnyWindowHandle::from(window);
+
         // Inactive window without script_active does not dispatch on_blur / on_focus.
         window
-            .update(cx, |this, window, cx| {
+            .update(cx, |_, window, cx| {
                 assert!(!window.is_window_active());
-                let a = this.a.clone();
                 window.focus(&a, cx);
                 window.draw(cx).clear(cx);
-                let b = this.b.clone();
                 window.focus(&b, cx);
                 window.draw(cx).clear(cx);
             })
@@ -11588,13 +11594,11 @@ mod tests {
 
         // With set_script_active(true), focus moves fire on_blur and on_focus while OS active stays false.
         window
-            .update(cx, |this, window, cx| {
+            .update(cx, |_, window, cx| {
                 window.set_script_active(true);
                 assert!(!window.is_window_active());
-                let a = this.a.clone();
                 window.focus(&a, cx);
                 window.draw(cx).clear(cx);
-                let b = this.b.clone();
                 window.focus(&b, cx);
                 window.draw(cx).clear(cx);
                 assert!(!window.is_window_active());

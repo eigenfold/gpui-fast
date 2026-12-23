@@ -43,10 +43,13 @@ use crate::directx_renderer::{
     DirectXGlobalElements, DirectXRenderPipelines, RENDER_TARGET_FORMAT,
     create_depth_stencil_texture_and_view,
 };
-use crate::fast::frame::{FrameState, Target, draw_scene, scene_globals, upload, upload_paths};
+use crate::fast::frame::{
+    FrameState, Target, draw_scene, scene_globals, set_font_params, upload, upload_paths,
+};
 use crate::fast::layers::TileCache;
 use crate::fast::layers::raster::{clear_color, rasterize};
 use crate::fast::layers::tile_cache::create_globals;
+use crate::headless::headless_font_rendering_params;
 
 const TILE: u32 = 512;
 
@@ -814,6 +817,8 @@ impl Harness {
             .ok()?;
         let globals = DirectXGlobalElements::new(&device).ok()?;
         set_rasterizer_state(&device, &context).ok()?;
+        // As creating a renderer does.
+        set_font_params(headless_font_rendering_params());
         let atlas = DirectXAtlas::new(&device, &context);
         Some(Harness {
             device,

@@ -140,6 +140,8 @@ pub use fast::layers::scene::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use fast::stats::LayoutStats;
+/// marklore: how many rows past their viewport lists keep ready.
+pub use fast::layers::lists::ListOverscan;
 /// marklore: scroll-layer decisions so far (without layer, painted, composited).
 pub use fast::layers::policy::decision_counts as scroll_layer_decisions;
 pub use fast::layers::policy::bypass_reasons as scroll_layer_bypass_reasons;

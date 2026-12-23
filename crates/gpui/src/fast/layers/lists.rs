@@ -2,13 +2,13 @@
 //!
 //! A virtual list renders only the rows it shows. Its layer holds more: the
 //! rows its viewport shows and two viewports' worth of rows on each side
-//! (the overscan), each painted into the layer at its place in content
-//! space and kept there by row. On a frame that only scrolled the list the
-//! rows the layer holds are neither rendered, laid out, prepainted nor
-//! painted: only the rows the scroll brought into the overscan are, and
-//! those whose hover changed, and are added to the layer, whose tiles over
-//! them become dirty (spec §8). Any other frame paints the rows afresh, as
-//! a div's layer is.
+//! (the overscan; an app may set another extent, see [`ListOverscan`]), each
+//! painted into the layer at its place in content space and kept there by
+//! row. On a frame that only scrolled the list the rows the layer holds are
+//! neither rendered, laid out, prepainted nor painted: only the rows the
+//! scroll brought into the overscan are, and those whose hover changed, and
+//! are added to the layer, whose tiles over them become dirty (spec §8). Any
+//! other frame paints the rows afresh, as a div's layer is.
 //!
 //! Each row the layer holds keeps what it handed the frame besides what it
 //! drew: where its prepaint and paint records (hitboxes, listeners, element
@@ -59,6 +59,7 @@ use crate::{
         IMAGE_ANIM_PAD_FLAG, ImageAnimation, PaintOperation, Primitive, image_animation_index,
     },
     size,
+    util::round_half_toward_zero,
 };
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
@@ -68,15 +69,77 @@ use std::{
     mem,
     ops::Range,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 /// Whether virtual lists get scroll layers.
 pub(crate) const LIST_LAYERS: bool = true;
-/// marklore: overscan margin (fraction of viewport height above and below) for replayed list layers.
-const LIST_OVERSCAN_VIEWPORTS: f32 = 1.0;
-/// marklore: wall-clock prepaint budget for offscreen overscan rows per frame so
-/// newly exposed overscan work smooths across scroll frames instead of spiking.
-const OVERSCAN_PREPAINT_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
+
+/// marklore: the rows past its viewport that a scrolled `list` or
+/// `uniform_list` keeps ready, so that a scroll shows them without rendering
+/// them. See [`App::set_list_overscan`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListOverscan {
+    /// How far past the viewport rows are kept on each side, in viewport
+    /// heights: 2 by default. A `uniform_list` keeps at least one row.
+    ///
+    /// A smaller value renders fewer rows nobody may ever see, and keeps the
+    /// memory, hitboxes and listeners of fewer; it suits lists whose rows are
+    /// costly to render. It costs smoothness: a fast scroll, or one that turns
+    /// back, sooner reaches rows that are not ready, which the frame showing
+    /// them then renders.
+    pub viewports: f32,
+    /// How long a frame may take over a `list`'s rows before it leaves the
+    /// rows past the viewport that are still missing to later frames. The time
+    /// runs from where the list begins to prepaint its rows, and again from
+    /// where it begins to paint those past the viewport. The rows shown are
+    /// drawn whatever they take. Without one, the default, a frame adds at
+    /// most three quarters of a viewport of rows, but the first one to keep
+    /// the rows of a `list`, and now and then one while it scrolls on,
+    /// renders all of them.
+    ///
+    /// It is read from the wall clock, so which frame renders a row then
+    /// depends on the machine. The rows of a `uniform_list`, all as costly as
+    /// each other, are only ever limited by number.
+    pub frame_budget: Option<Duration>,
+}
+
+impl Default for ListOverscan {
+    fn default() -> Self {
+        Self {
+            viewports: paint::OVERSCAN_VIEWPORTS,
+            frame_budget: None,
+        }
+    }
+}
+
+impl ListOverscan {
+    /// Whether a frame that began on the rows at `began` has no time left for
+    /// those past the viewport.
+    fn out_of_time(&self, began: Instant) -> bool {
+        self.frame_budget
+            .is_some_and(|budget| began.elapsed() >= budget)
+    }
+}
+
+impl App {
+    /// marklore: the rows past their viewport that lists keep ready.
+    pub fn list_overscan(&self) -> ListOverscan {
+        self.fast_list_overscan
+    }
+
+    /// marklore: sets how many rows past their viewport the lists of every
+    /// window keep ready, from the next frame each draws. A negative number of
+    /// viewports is taken as none, and one that is not finite as the default.
+    pub fn set_list_overscan(&mut self, mut overscan: ListOverscan) {
+        overscan.viewports = if overscan.viewports.is_finite() {
+            overscan.viewports.max(0.)
+        } else {
+            ListOverscan::default().viewports
+        };
+        self.fast_list_overscan = overscan;
+    }
+}
 
 /// Whether a virtual list may use its layer this frame: layers are active,
 /// and accessibility is not, as a list's layer holds rows its viewport
@@ -502,7 +565,8 @@ pub(crate) struct Rows(Option<RowPlan>);
 
 /// The rows `visible` and `overscan` rows on each side, of `item_count`.
 fn needed_rows(visible: &Range<usize>, overscan: usize, item_count: usize) -> Range<usize> {
-    visible.start.saturating_sub(overscan).min(item_count)..(visible.end + overscan).min(item_count)
+    visible.start.saturating_sub(overscan).min(item_count)
+        ..visible.end.saturating_add(overscan).min(item_count)
 }
 
 /// How many viewports of rows a frame keeping a list's rows may render, the
@@ -933,7 +997,7 @@ pub(crate) fn begin_uniform_list(
         }
         return Rows(None);
     }
-    let overscan = (viewport.size.height * LIST_OVERSCAN_VIEWPORTS / item_height)
+    let overscan = (viewport.size.height * cx.list_overscan().viewports / item_height)
         .ceil()
         .max(1.) as usize;
     let needed = needed_rows(visible, overscan, item_count);
@@ -2255,19 +2319,27 @@ pub(crate) fn keeps_row(
 /// row is a whole number of device pixels where layers are compiled (see
 /// [`paint::snap_scroll_offset`]); and notes where the row lies, for the
 /// list's layer.
+///
+/// Both the offset and where the row then lies are settled (see
+/// [`settled`]) before they are rounded: with a layer the list may know the
+/// heights of more rows above, and adds up to the same place with other last
+/// bits. Rows with an edge half way between device pixels, as rows of 30 px
+/// have at a scale of 1.25, would be rounded to either side by them.
 pub(crate) fn snap_item_origin(
     window: &mut Window,
     state: &crate::StateInner,
     scroll_top: &crate::ListOffset,
     origin: &mut Point<Pixels>,
 ) {
-    if !LIST_LAYERS {
+    if !LIST_LAYERS || !COMPILED {
         origin.y -= scroll_top.offset_in_item;
         return;
     }
+    let scale_factor = window.scale_factor();
     let offset = state.scroll_top(scroll_top);
-    let snapped = paint::snap_scroll_offset(window, point(px(0.), offset)).y;
-    origin.y -= scroll_top.offset_in_item + (snapped - offset);
+    let snapped = px(round_half_toward_zero(settled(offset.0 * scale_factor)) / scale_factor);
+    let scrolled = scroll_top.offset_in_item + (snapped - offset);
+    origin.y -= px(settled(scrolled.0 * scale_factor) / scale_factor);
     if let Some(frame) = list_frame(window, &state.version) {
         frame.anchor = Some((scroll_top.item_ix, *origin));
         // The list lays out its rows again, after an autoscroll.
@@ -2275,6 +2347,15 @@ pub(crate) fn snap_item_origin(
         frame.row_prepaints.clear();
         frame.open_row = None;
     }
+}
+
+/// `value`, a length in device pixels added up from rows' heights, without
+/// the last bits that depend on which heights were added and in what order.
+/// It moves by less than the hundredth of a device pixel the rows a layer
+/// holds may be off by, even where two settled lengths are compared.
+fn settled(value: f32) -> f32 {
+    const STEPS_PER_PIXEL: f32 = 128.;
+    (value * STEPS_PER_PIXEL).round() / STEPS_PER_PIXEL
 }
 
 /// Moves `origin`, where a `list` is about to prepaint its row `ix`, to
@@ -2370,7 +2451,7 @@ pub(crate) fn end_list(
     render_item: &mut crate::RenderItemFn,
     bounds: Bounds<Pixels>,
     padding: crate::Edges<Pixels>,
-    prepaint_t0: std::time::Instant,
+    prepaint_t0: Instant,
 ) -> (Vec<(usize, Size<Pixels>)>, Option<Range<usize>>) {
     if !LIST_LAYERS {
         return (Vec::new(), None);
@@ -2446,7 +2527,8 @@ pub(crate) fn end_list(
     let frame_translation = translation.unwrap_or_default();
     frame.translation = frame_translation;
 
-    // The rows shown and up to two viewports' height of rows on each side.
+    // The rows shown and those around them that [`ListOverscan`] asks for.
+    let overscan = cx.list_overscan();
     let layer = window.fast_layers.layers.get_mut(&id).unwrap();
     let mode = layer
         .rows
@@ -2472,7 +2554,7 @@ pub(crate) fn end_list(
     };
     let extent = match mode {
         Mode::Repaint if !promoting => Pixels::ZERO,
-        _ => viewport.size.height * LIST_OVERSCAN_VIEWPORTS,
+        _ => viewport.size.height * overscan.viewports,
     };
     let (top, bottom) = (viewport.top() - extent, viewport.bottom() + extent);
     let available = crate::size(
@@ -2531,15 +2613,17 @@ pub(crate) fn end_list(
         Mode::Repaint => (Pixels::ZERO, Pixels::ZERO),
     };
     // A row the layer lacks is added only if it fits what is left, or was
-    // rendered to learn its height: that is paid for already. Share the
-    // frame's prepaint+overscan budget so lookahead work smooths across frames.
-    let order = if toward_end == Some(false) { [false, true] } else { [true, false] };
+    // rendered to learn its height: that is paid for already. Where the frame
+    // is held to a time ([`ListOverscan::frame_budget`]), which it shares with
+    // the rows shown, the side the list scrolls toward comes first.
+    let timed = overscan.frame_budget.is_some();
+    let order = if timed && toward_end == Some(false) { [false, true] } else { [true, false] };
     for walk_end in order {
         if walk_end {
             let mut left = end_budget;
             while end < item_count && end_y < bottom {
                 if !held.contains(&end)
-                    && (left <= Pixels::ZERO || prepaint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET)
+                    && (left <= Pixels::ZERO || overscan.out_of_time(prepaint_t0))
                 {
                     break;
                 }
@@ -2558,7 +2642,7 @@ pub(crate) fn end_list(
             let mut left = start_budget;
             while start > 0 && start_y > top {
                 if !held.contains(&(start - 1))
-                    && (left <= Pixels::ZERO || prepaint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET)
+                    && (left <= Pixels::ZERO || overscan.out_of_time(prepaint_t0))
                 {
                     break;
                 }
@@ -2682,19 +2766,22 @@ pub(crate) fn end_list(
         .filter(|(row, _)| !prepainted.contains(row))
         .map(|(row, slot)| (*row, slot.origin.y))
         .collect();
-    to_prepaint.sort_by(|&(row_a, top_a), &(row_b, top_b)| {
-        let dist = |row: usize, top: Pixels| -> f32 {
-            let (_, h) = tops[&row];
-            if top + h <= viewport.top() {
-                (viewport.top() - (top + h)).0
-            } else if top >= viewport.bottom() {
-                (top - viewport.bottom()).0
-            } else {
-                -1.0
-            }
-        };
-        dist(row_a, top_a).total_cmp(&dist(row_b, top_b)).then_with(|| row_a.cmp(&row_b))
-    });
+    if timed {
+        // Nearest first, for the time to run out on the rows farthest away.
+        to_prepaint.sort_by(|&(row_a, top_a), &(row_b, top_b)| {
+            let dist = |row: usize, top: Pixels| -> f32 {
+                let (_, h) = tops[&row];
+                if top + h <= viewport.top() {
+                    (viewport.top() - (top + h)).0
+                } else if top >= viewport.bottom() {
+                    (top - viewport.bottom()).0
+                } else {
+                    -1.0
+                }
+            };
+            dist(row_a, top_a).total_cmp(&dist(row_b, top_b)).then_with(|| row_a.cmp(&row_b))
+        });
+    }
     if let Some(painting) = window.fast_layers.painting.as_mut() {
         painting.painted_region = painted_region;
     }
@@ -2708,7 +2795,7 @@ pub(crate) fn end_list(
     for (row, top) in to_prepaint {
         let (_, height) = tops[&row];
         let hidden = top + height <= viewport.top() || top >= viewport.bottom();
-        if hidden && prepaint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET {
+        if hidden && overscan.out_of_time(prepaint_t0) {
             unplaced.push(row);
             continue;
         }
@@ -2875,10 +2962,11 @@ pub(crate) fn end_paint_list(window: &mut Window, cx: &mut App, state: &crate::L
     };
     let visible = frame.visible.clone();
     let extra = mem::take(&mut frame.extra);
-    let paint_t0 = std::time::Instant::now();
+    let overscan = cx.list_overscan();
+    let paint_t0 = Instant::now();
     let mut skipped = Vec::new();
     for (row, mut element) in extra {
-        if !visible.contains(&row) && paint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET {
+        if !visible.contains(&row) && overscan.out_of_time(paint_t0) {
             skipped.push(row);
             continue;
         }

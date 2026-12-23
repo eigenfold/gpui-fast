@@ -22,7 +22,8 @@ drawing as it does without layers, and how to verify and measure layers.
   content is a child view or plain elements in the same view.
 - `uniform_list` and `list` (`fast::layers::lists`), unless flipped
   vertically. A list's layer holds the rows its viewport shows and two
-  viewports of rows on each side, each row kept apart:
+  viewports of rows on each side (`App::set_list_overscan` sets another
+  extent, and a time a frame may take over them), each row kept apart:
   - A frame that only scrolled the list renders only the rows the scroll
     brought into the overscan, the rows whose hover changes and the rows
     that show again after leaving the viewport. Every other row it keeps:

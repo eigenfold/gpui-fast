@@ -4761,7 +4761,8 @@ mod test {
         // Enable scroll layer reuse and scroll by a fractional pixel amount.
         state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(3.3) });
         draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
-        assert_eq!(state.laid_out_item_range(), 1..6);
+        // The viewport shows 23.3..123.3 of the list, so the top 3.3 px of row 6 too.
+        assert_eq!(state.laid_out_item_range(), 1..7);
 
         let (raw_y, h) = state.item_span(2).unwrap();
         let (snap_y, snap_h) = state.item_span_snapped(2, 2.0).unwrap();

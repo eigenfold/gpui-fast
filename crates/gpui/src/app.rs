@@ -1061,6 +1061,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    pub(crate) fast_list_overscan: crate::fast::layers::lists::ListOverscan,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1182,6 +1183,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                fast_list_overscan: crate::fast::layers::lists::ListOverscan::default(),
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,

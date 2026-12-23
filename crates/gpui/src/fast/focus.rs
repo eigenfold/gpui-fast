@@ -471,12 +471,15 @@ mod tests {
                 .unwrap()
         };
 
+        // The platform reports the activation on the executor, and focus events are
+        // only dispatched to an active window.
+        cx.update_window(window.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
         // Initial draw and focus on A (no previous focus -> full refresh).
-        cx.update_window(window.into(), |_, window, cx| {
-            window.activate_window();
-            window.focus(&fa, cx);
-        })
-        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| window.focus(&fa, cx))
+            .unwrap();
         draw(&mut cx);
         assert_eq!(*events.borrow(), vec!["a:focus"]);
         events.borrow_mut().clear();
@@ -639,8 +642,10 @@ mod tests {
                 (view.a.read(cx).focus.clone(), view.b.read(cx).focus.clone())
             })
             .unwrap();
+        cx.update_window(window.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
-            window.activate_window();
             window.focus(&fa, cx);
             window.draw(cx).clear(cx);
         })

@@ -1039,6 +1039,91 @@ mod uniform {
             assert_eq!(kept, before.len(), "step {step}");
         }
     }
+
+    /// Scrolls a list to its rows 32..37 and checks that its layer then holds
+    /// `beyond` rows on each side of those, and behind them no more rows left
+    /// over than it drops at a time.
+    fn holds_rows_beyond_those_shown(cx: &mut TestAppContext, beyond: usize) {
+        let (handle, _) = page(cx, 1000);
+        let window = handle.into();
+        promote(cx, window);
+        for _ in 0..30 {
+            wheel(cx, window, -ROW_HEIGHT);
+        }
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        let held = held_rows(cx, window);
+        let (first, last) = (held[0], held[held.len() - 1]);
+        assert_eq!(held, (first..last + 1).collect::<Vec<_>>());
+        assert_eq!(last, 36 + beyond);
+        let left_over = (5 + 2 * beyond) / 4;
+        assert!(
+            (32 - beyond - left_over..=32 - beyond).contains(&first),
+            "holds rows from {first}"
+        );
+    }
+
+    #[crate::test]
+    fn a_uniform_list_holds_two_viewports_of_rows_on_each_side(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        holds_rows_beyond_those_shown(cx, 10);
+    }
+
+    #[crate::test]
+    fn a_uniform_list_holds_the_viewports_of_rows_it_is_set_to(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        cx.update(|cx| {
+            cx.set_list_overscan(crate::ListOverscan {
+                viewports: 1.,
+                ..Default::default()
+            })
+        });
+        holds_rows_beyond_those_shown(cx, 5);
+    }
+
+    /// An extent past the end of any list holds every row.
+    #[crate::test]
+    fn a_uniform_list_set_to_an_endless_overscan_holds_every_row(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        cx.update(|cx| {
+            cx.set_list_overscan(crate::ListOverscan {
+                viewports: f32::MAX,
+                ..Default::default()
+            })
+        });
+        let (handle, _) = page(cx, 30);
+        let window = handle.into();
+        promote(cx, window);
+        for _ in 0..30 {
+            wheel(cx, window, -1.);
+        }
+        assert_eq!(held_rows(cx, window), (0..30).collect::<Vec<_>>());
+    }
+
+    #[crate::test]
+    fn an_overscan_that_makes_no_sense_is_not_taken(cx: &mut TestAppContext) {
+        let taken = |cx: &mut TestAppContext, viewports: f32| {
+            cx.update(|cx| {
+                cx.set_list_overscan(crate::ListOverscan {
+                    viewports,
+                    ..Default::default()
+                });
+                cx.list_overscan().viewports
+            })
+        };
+        assert_eq!(cx.update(|cx| cx.list_overscan().viewports), 2.);
+        assert_eq!(cx.update(|cx| cx.list_overscan().frame_budget), None);
+        assert_eq!(taken(cx, 0.5), 0.5);
+        assert_eq!(taken(cx, -1.), 0.);
+        for viewports in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(taken(cx, viewports), 2., "{viewports}");
+        }
+    }
 }
 
 mod list {
@@ -1278,6 +1363,122 @@ mod list {
         // Expensive extensions may fall back; the differential helper also
         // checks that the cached path renders fewer rows overall.
         assert!(extended > 250, "frames kept the rows held ({extended})");
+    }
+
+    /// The rows, of heights [`row_height`], that reach into the list's
+    /// viewport scrolled by `offset` or lie within `beyond` px of it.
+    fn rows_within(offset: f32, beyond: f32) -> std::ops::Range<usize> {
+        let (mut row, mut top) = (0, -offset);
+        while top + row_height(row) <= -beyond {
+            top += row_height(row);
+            row += 1;
+        }
+        let first = row;
+        while top < VIEWPORT_HEIGHT + beyond {
+            top += row_height(row);
+            row += 1;
+        }
+        first..row
+    }
+
+    /// Scrolls a list by 640 px and checks that its layer then holds the rows
+    /// within `beyond` px of those shown, and behind them no more rows left
+    /// over than it drops at a time.
+    fn holds_rows_beyond_those_shown(cx: &mut TestAppContext, beyond: f32) {
+        let state = ListState::new(1000, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window = handle.into();
+        promote(cx, window);
+        for _ in 0..30 {
+            wheel(cx, window, -20.);
+        }
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-640.));
+        let held = held_rows(cx, window);
+        let (first, last) = (held[0], held[held.len() - 1]);
+        assert_eq!(held, (first..last + 1).collect::<Vec<_>>());
+        let wanted = rows_within(640., beyond);
+        assert_eq!(last + 1, wanted.end);
+        let left_over = (wanted.len() / 4).max(1);
+        assert!(
+            (wanted.start - left_over..=wanted.start).contains(&first),
+            "holds rows from {first}, wanted {wanted:?}"
+        );
+    }
+
+    #[crate::test]
+    fn a_list_holds_two_viewports_of_rows_on_each_side(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        holds_rows_beyond_those_shown(cx, 2. * VIEWPORT_HEIGHT);
+    }
+
+    #[crate::test]
+    fn a_list_holds_the_viewports_of_rows_it_is_set_to(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        cx.update(|cx| {
+            cx.set_list_overscan(crate::ListOverscan {
+                viewports: 1.,
+                ..Default::default()
+            })
+        });
+        holds_rows_beyond_those_shown(cx, VIEWPORT_HEIGHT);
+    }
+
+    /// A frame with no time for the rows past the viewport leaves them out,
+    /// even the one that promotes the layer, and draws the rows shown.
+    #[crate::test]
+    fn a_list_out_of_time_holds_the_rows_shown_alone(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        cx.update(|cx| {
+            cx.set_list_overscan(crate::ListOverscan {
+                viewports: 1.,
+                frame_budget: Some(std::time::Duration::ZERO),
+            })
+        });
+        let state = ListState::new(1000, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state);
+        let window = handle.into();
+        promote(cx, window);
+        assert_eq!(
+            held_rows(cx, window),
+            rows_within(40., 0.).collect::<Vec<_>>()
+        );
+    }
+
+    #[crate::test]
+    fn a_list_set_to_less_overscan_matches_layers_off(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for frame_budget in [None, Some(std::time::Duration::ZERO)] {
+            cx.update(|cx| {
+                cx.set_list_overscan(crate::ListOverscan {
+                    viewports: 1.,
+                    frame_budget,
+                })
+            });
+            for alignment in [ListAlignment::Top, ListAlignment::Bottom] {
+                let label = format!("{frame_budget:?}, {alignment:?}");
+                let (with_layers, _) =
+                    page_at(cx, ListState::new(300, alignment, px(50.)), 1.25);
+                let (without_layers, _) =
+                    page_at(cx, ListState::new(300, alignment, px(50.)), 1.25);
+                let composited = compare_with_layers_off(
+                    cx,
+                    with_layers.into(),
+                    without_layers.into(),
+                    &fractional_deltas(0, 120),
+                    &label,
+                );
+                assert!(composited > 0, "{label}");
+            }
+        }
     }
 
     #[crate::test]
