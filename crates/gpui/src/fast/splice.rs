@@ -21,6 +21,7 @@
 //! was placed as an entity or an `AnyView`, and [`Rebuild`] what it inherited.
 
 use crate::fast::dependencies::{RenderDependencies, StateRead, StateReadSpan};
+use crate::fast::focus::FocusReads;
 use crate::fast::layers::invalidate::{offset_read_changed, read_an_offset};
 use crate::fast::retained::{EnclosingRetained, OpenPaint};
 use crate::fast::retained::{
@@ -213,6 +214,7 @@ pub(crate) struct Splice {
     previous: usize,
     entity_updates: u64,
     kept_states: Rc<[StateRead]>,
+    kept_focus_reads: FocusReads,
     reads: Option<StateReadSpan>,
     gaps: Vec<Gap>,
     offset_readers: SmallVec<[usize; 4]>,
@@ -396,6 +398,12 @@ impl Window {
             &record.dependencies.states,
             gaps.iter().map(|&gap| &records[gap].dependencies),
         )?;
+        let kept_focus_reads = crate::fast::focus::focus_reads_outside_gaps(
+            self,
+            cx,
+            &record.dependencies,
+            gaps.iter().map(|&gap| &records[gap].dependencies),
+        )?;
         let offset_readers = self.copied_offset_readers(previous, gaps.iter().copied());
         let mut kept = kept_keys(
             &layout.keys,
@@ -469,6 +477,7 @@ impl Window {
         cx.replay_with_states(
             &self.rendered_frame.retained.records[previous].dependencies,
             &kept_states,
+            &kept_focus_reads,
         );
         let held = if unchanged {
             Vec::new()
@@ -508,6 +517,7 @@ impl Window {
             previous,
             entity_updates,
             kept_states,
+            kept_focus_reads,
             reads: cx.state_reads_since(start),
             gaps: built,
             offset_readers,
@@ -589,6 +599,12 @@ impl Window {
             &record.dependencies.states,
             gaps.iter().map(|&gap| &records[gap].dependencies),
         )?;
+        let kept_focus_reads = crate::fast::focus::focus_reads_outside_gaps(
+            self,
+            cx,
+            &record.dependencies,
+            gaps.iter().map(|&gap| &records[gap].dependencies),
+        )?;
         let offset_readers = self.copied_offset_readers(previous, gaps.iter().copied());
         let gaps = gaps
             .into_iter()
@@ -598,12 +614,14 @@ impl Window {
         cx.replay_with_states(
             &self.rendered_frame.retained.records[previous].dependencies,
             &kept_states,
+            &kept_focus_reads,
         );
         let writes_now = cx.entities.write_generation();
         Some(Splice {
             previous,
             entity_updates,
             kept_states,
+            kept_focus_reads,
             reads: cx.state_reads_since(start),
             gaps,
             offset_readers,
@@ -1040,6 +1058,7 @@ impl Window {
         let Splice {
             previous,
             kept_states,
+            kept_focus_reads,
             mut gaps,
             offset_readers,
             layout,
@@ -1194,6 +1213,7 @@ impl Window {
             .dependencies
             .written_up_to(writes_now);
         dependencies.states = kept_states;
+        dependencies.focus_reads = kept_focus_reads;
         // Advance only the aggregate; each view keeps its own read checkpoint.
         dependencies.updates = entity_updates;
         for gap in &gaps {

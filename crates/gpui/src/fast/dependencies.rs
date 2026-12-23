@@ -571,13 +571,14 @@ impl App {
     /// Tells the window, and any recording that is open, that `dependencies`
     /// were read again, as they are when a subtree built from them is reused.
     pub(crate) fn replay_dependencies(&mut self, dependencies: &RenderDependencies) {
-        self.replay_with_states(dependencies, &dependencies.states);
+        self.replay_with_states(dependencies, &dependencies.states, &dependencies.focus_reads);
     }
 
     pub(crate) fn replay_with_states(
         &mut self,
         dependencies: &RenderDependencies,
         states: &[StateRead],
+        focus_reads: &crate::fast::focus::FocusReads,
     ) {
         let start = LogRanges {
             entities: self.entities.access_log.len()..0,
@@ -601,7 +602,7 @@ impl App {
                 .extend_from_slice(states);
             let offset_reads =
                 crate::fast::layers::invalidate::replay_offset_reads(&dependencies.offset_reads);
-            let focus_reads = crate::fast::focus::replay_focus_reads(&dependencies.focus_reads);
+            let focus_reads = crate::fast::focus::replay_focus_reads(focus_reads);
             // Read through the subtree being reused, not by the recording
             // it is reused in.
             let ranges = LogRanges {

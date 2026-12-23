@@ -19,7 +19,7 @@
 
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::atomic::Ordering};
 
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::FxHashMap;
 
 use crate::fast::dependencies::RenderDependencies;
 use crate::{App, FocusHandle, FocusId, Window};
@@ -41,7 +41,9 @@ pub(crate) enum FocusRead {
 #[derive(Default)]
 struct FocusReadLog {
     recordings: usize,
-    reads: Vec<FocusRead>,
+    /// Each read, with how many times it was made: more than once for the
+    /// reads of a reused subtree, read again all at once.
+    reads: Vec<(FocusRead, usize)>,
 }
 
 thread_local! {
@@ -118,27 +120,33 @@ pub(crate) fn replay_focus_reads(reads: &FocusReads) -> Range<usize> {
 
 /// The focus reads a retained subtree or scroll layer made. Empty for subtrees
 /// that do not read focus, taking no heap allocation.
+///
+/// Each read is kept with how many times it was made, so that a splice can
+/// take away those of the views it builds again without losing the same read
+/// made elsewhere, as for [`crate::fast::dependencies::StateRead`].
 #[derive(Clone, Default)]
-pub(crate) struct FocusReads(Option<Rc<[FocusRead]>>);
+pub(crate) struct FocusReads(Option<Rc<[(FocusRead, usize)]>>);
 
 impl FocusReads {
-    fn of(reads: &[FocusRead]) -> Self {
+    fn of(reads: &[(FocusRead, usize)]) -> Self {
         if reads.is_empty() {
             return FocusReads(None);
         }
-        let mut unique = Vec::with_capacity(reads.len().min(16));
-        if reads.len() <= 8 {
-            for &read in reads {
-                if !unique.contains(&read) {
-                    unique.push(read);
-                }
-            }
-        } else {
-            let mut seen = FxHashSet::with_capacity_and_hasher(reads.len(), Default::default());
-            for &read in reads {
-                if seen.insert(read) {
-                    unique.push(read);
-                }
+        let mut unique = Vec::<(FocusRead, usize)>::with_capacity(reads.len().min(16));
+        let mut indices = FxHashMap::default();
+        for &(read, count) in reads {
+            let index = if reads.len() <= 8 {
+                unique
+                    .iter()
+                    .position(|&(other, _)| other == read)
+                    .unwrap_or(unique.len())
+            } else {
+                *indices.entry(read).or_insert(unique.len())
+            };
+            if let Some((_, first)) = unique.get_mut(index) {
+                *first = first.saturating_add(count);
+            } else {
+                unique.push((read, count));
             }
         }
         FocusReads(Some(unique.into()))
@@ -148,7 +156,6 @@ impl FocusReads {
         match (&self.0, &other.0) {
             (_, None) => self.clone(),
             (None, _) => other.clone(),
-            (Some(a), Some(b)) if Rc::ptr_eq(a, b) => self.clone(),
             (Some(a), Some(b)) => {
                 let mut combined = Vec::with_capacity(a.len() + b.len());
                 combined.extend_from_slice(a);
@@ -157,13 +164,63 @@ impl FocusReads {
             }
         }
     }
+
+    /// These reads without those in `gaps`, which were made among them.
+    /// `None` if they were not all made among them.
+    fn without<'a>(&self, gaps: impl Iterator<Item = &'a FocusReads>) -> Option<Self> {
+        let Some(reads) = &self.0 else {
+            return Some(self.clone());
+        };
+        let mut removed = FxHashMap::<FocusRead, usize>::default();
+        for &(read, count) in gaps.filter_map(|gap| gap.0.as_deref()).flatten() {
+            let total = removed.entry(read).or_default();
+            *total = total.saturating_add(count);
+        }
+        if removed.is_empty() {
+            return Some(self.clone());
+        }
+        let mut kept = Vec::with_capacity(reads.len());
+        for &(read, count) in reads.iter() {
+            // A saturated count no longer proves that all reads are gone.
+            let count = match removed.get(&read) {
+                Some(&removed) if count != usize::MAX => count.checked_sub(removed)?,
+                _ => count,
+            };
+            if count != 0 {
+                kept.push((read, count));
+            }
+        }
+        Some(FocusReads((!kept.is_empty()).then(|| kept.into())))
+    }
+}
+
+/// The focus reads in `dependencies` made outside the nested views whose
+/// dependencies are `gaps`, for a view drawn from last frame around those
+/// views while they are built again. What they read last frame would
+/// otherwise have the view built on the next frame for a focus move it was
+/// drawn for already. `None` if one of the reads left gives a different
+/// answer now, or it cannot be told which are left.
+pub(crate) fn focus_reads_outside_gaps<'a>(
+    window: &Window,
+    cx: &App,
+    dependencies: &RenderDependencies,
+    gaps: impl Iterator<Item = &'a RenderDependencies>,
+) -> Option<FocusReads> {
+    let kept = dependencies
+        .focus_reads
+        .without(gaps.map(|gap| &gap.focus_reads))?;
+    let changed = kept
+        .0
+        .as_deref()
+        .is_some_and(|reads| focus_reads_changed_slow(window, cx, reads));
+    (!changed).then_some(kept)
 }
 
 #[inline]
 fn note_read(read: FocusRead) {
     FOCUS_READS.with_borrow_mut(|log| {
         if log.recordings > 0 {
-            log.reads.push(read);
+            log.reads.push((read, 1));
         }
     });
 }
@@ -256,7 +313,7 @@ pub(crate) fn focus_read_changed(
     focus_reads_changed_slow(window, cx, reads)
 }
 
-fn focus_reads_changed_slow(window: &Window, cx: &App, reads: &[FocusRead]) -> bool {
+fn focus_reads_changed_slow(window: &Window, cx: &App, reads: &[(FocusRead, usize)]) -> bool {
     let current = window.focus;
     let mut live: Option<Option<FocusId>> = None;
     let mut live_current = || *live.get_or_insert_with(|| live_focus_id(window, cx));
@@ -273,7 +330,7 @@ fn focus_reads_changed_slow(window: &Window, cx: &App, reads: &[FocusRead]) -> b
         })
     };
 
-    reads.iter().any(|&read| match read {
+    reads.iter().any(|&(read, _)| match read {
         FocusRead::IsFocused(id, was) => (current == Some(id)) != was,
         FocusRead::Focused(was) => live_current() != was,
         FocusRead::ContainsFocused(id, was) => {
@@ -339,10 +396,29 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
+    use super::{FocusRead, FocusReads};
     use crate::{
-        AppContext, Context, Entity, FocusHandle, IntoElement, InteractiveElement, ParentElement,
-        Render, Styled, TestAppContext, Window, div, px,
+        AppContext, Context, Entity, FocusHandle, FocusId, IntoElement, InteractiveElement,
+        ParentElement, Render, Styled, TestAppContext, Window, div, px,
     };
+
+    #[test]
+    fn reads_of_a_rebuilt_view_go_and_the_same_read_elsewhere_stays() {
+        let own = FocusRead::Focused(None);
+        let shared = FocusRead::IsFocused(FocusId::default(), true);
+        let nested = FocusRead::ContainsFocused(FocusId::default(), true);
+        let all = FocusReads::of(&[(own, 1), (shared, 1), (nested, 2), (shared, 1)]);
+        let gap = FocusReads::of(&[(shared, 1), (nested, 1), (nested, 1)]);
+
+        let kept = all.without([&gap].into_iter()).unwrap();
+        assert_eq!(kept.0.as_deref(), Some(&[(own, 1), (shared, 1)][..]));
+
+        let none = gap.without([&gap].into_iter()).unwrap();
+        assert!(none.0.is_none());
+
+        // Reads that were not made among these cannot be taken away.
+        assert!(gap.without([&gap, &gap].into_iter()).is_none());
+    }
 
     struct FocusPane {
         focus: FocusHandle,
