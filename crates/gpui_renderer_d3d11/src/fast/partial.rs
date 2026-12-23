@@ -1238,7 +1238,7 @@ pub(crate) fn draw(
 ) -> Result<bool> {
     // As `render` clears.
     let clear = match background {
-        gpui::WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+        gpui::WindowBackgroundAppearance::Opaque => crate::window_theme::opaque_clear_color(),
         _ => [0.0f32; 4],
     };
     let mut partial = std::mem::take(&mut renderer.fast_partial);

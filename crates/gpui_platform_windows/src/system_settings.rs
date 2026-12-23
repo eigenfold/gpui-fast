@@ -10,11 +10,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW,
 };
 
+const SPI_GETCLIENTAREAANIMATION: SYSTEM_PARAMETERS_INFO_ACTION =
+    SYSTEM_PARAMETERS_INFO_ACTION(0x1042);
+const SPI_SETCLIENTAREAANIMATION: SYSTEM_PARAMETERS_INFO_ACTION =
+    SYSTEM_PARAMETERS_INFO_ACTION(0x1043);
+
 /// Windows settings pulled from SystemParametersInfo
 /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow
 #[derive(Default, Debug, Clone)]
 pub(crate) struct WindowsSystemSettings {
     pub(crate) mouse_wheel_settings: MouseWheelSettings,
+    pub(crate) client_area_animation: Cell<bool>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -34,18 +40,52 @@ impl WindowsSystemSettings {
 
     fn init(&mut self) {
         self.mouse_wheel_settings.update();
+        self.client_area_animation
+            .set(query_client_area_animation().unwrap_or(true));
     }
 
-    pub(crate) fn update(&self, wparam: usize) {
+    pub(crate) fn update(&self, wparam: usize) -> Option<bool> {
         match SYSTEM_PARAMETERS_INFO_ACTION(wparam as u32) {
-            SPI_SETWHEELSCROLLLINES | SPI_SETWHEELSCROLLCHARS => self.update_mouse_wheel_settings(),
-            _ => {}
+            SPI_GETWHEELSCROLLLINES
+            | SPI_GETWHEELSCROLLCHARS
+            | SPI_SETWHEELSCROLLLINES
+            | SPI_SETWHEELSCROLLCHARS => {
+                self.update_mouse_wheel_settings();
+                None
+            }
+            SPI_GETCLIENTAREAANIMATION | SPI_SETCLIENTAREAANIMATION => {
+                self.refresh_client_area_animation()
+            }
+            _ if wparam == 0 => self.refresh_client_area_animation(),
+            _ => None,
         }
+    }
+
+    fn refresh_client_area_animation(&self) -> Option<bool> {
+        let enabled = query_client_area_animation()?;
+        if enabled != self.client_area_animation.get() {
+            self.client_area_animation.set(enabled);
+            return Some(!enabled);
+        }
+        None
     }
 
     fn update_mouse_wheel_settings(&self) {
         self.mouse_wheel_settings.update();
     }
+}
+
+fn query_client_area_animation() -> Option<bool> {
+    let mut value: i32 = 1;
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut value) as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    };
+    result.log_err().map(|()| value != 0)
 }
 
 impl MouseWheelSettings {

@@ -363,6 +363,8 @@ impl PrepaintStateIndex {
             tooltips_index: self.tooltips_index - from.tooltips_index + to.tooltips_index,
             deferred_draws_index: self.deferred_draws_index - from.deferred_draws_index
                 + to.deferred_draws_index,
+            prepaint_listeners_index: self.prepaint_listeners_index - from.prepaint_listeners_index
+                + to.prepaint_listeners_index,
             dispatch_tree_index: self.dispatch_tree_index - from.dispatch_tree_index
                 + to.dispatch_tree_index,
             accessed_element_states_index: self.accessed_element_states_index
@@ -384,6 +386,7 @@ impl PartialEq for PrepaintStateIndex {
             hitboxes_index,
             tooltips_index,
             deferred_draws_index,
+            prepaint_listeners_index,
             dispatch_tree_index,
             accessed_element_states_index,
             line_layout_index,
@@ -393,6 +396,7 @@ impl PartialEq for PrepaintStateIndex {
             && *hitboxes_index == other.hitboxes_index
             && *tooltips_index == other.tooltips_index
             && *deferred_draws_index == other.deferred_draws_index
+            && *prepaint_listeners_index == other.prepaint_listeners_index
             && *dispatch_tree_index == other.dispatch_tree_index
             && *accessed_element_states_index == other.accessed_element_states_index
             && *line_layout_index == other.line_layout_index
@@ -672,6 +676,7 @@ impl Window {
         };
         if changed
             || crate::fast::layers::invalidate::offset_read_changed(self, &record.dependencies)
+            || crate::fast::focus::focus_read_changed(self, cx, &record.dependencies)
             || !self.hovers_unchanged(&record.hover_dependencies)
         {
             return None;
@@ -1242,6 +1247,7 @@ impl Window {
             };
             let changed_alone = || {
                 crate::fast::layers::invalidate::offset_read_changed(self, &record.own_dependencies)
+                    || crate::fast::focus::focus_read_changed(self, cx, &record.own_dependencies)
             };
             if record.is_cached() {
                 // A cached view is drawn again for what is notified, not
@@ -1266,7 +1272,10 @@ impl Window {
             }
             // A view inside a cached view only updated is built again only
             // if the cached view is, as upstream does.
-            if !cached.is_empty() && !cx.notified_dependencies_changed(&record.own_dependencies) {
+            if !cached.is_empty()
+                && !cx.notified_dependencies_changed(&record.own_dependencies)
+                && !changed_alone()
+            {
                 continue;
             }
             changed.push(entity);

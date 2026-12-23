@@ -278,6 +278,18 @@ pub(crate) fn note_list_scrolled(
     }
 }
 
+/// marklore: the placement [`note_list_scrolled`] takes, for a scroll that no
+/// wheel listener of the list saw: that of the list whose state `version`
+/// counts changes of, or `None` when no list of it is registered, as one drawn
+/// inside another layer is not (see [`forget_list`]).
+pub(crate) fn list_placement(window: &Window, version: &StateVersion) -> Option<PathHash> {
+    let containers = &window.fast_layers.scrolls.containers;
+    containers.iter().find_map(|(id, container)| {
+        let (painted, _) = container.version.as_ref()?;
+        (painted.id() == version.id()).then_some(id.hash)
+    })
+}
+
 /// Remembers the list whose state `version` counts changes of as a scroll
 /// container painted under the id `id`, which lists, having no id of their
 /// own, are given (see [`crate::fast::layers::lists`]). Its offset lives in
@@ -383,6 +395,7 @@ thread_local! {
 pub(crate) struct ListBuilt {
     epoch: u64,
     pub(crate) offsets: usize,
+    pub(crate) focus_reads: usize,
     pub(crate) entities: usize,
     pub(crate) globals: usize,
     pub(crate) states: usize,
@@ -395,12 +408,14 @@ pub(crate) fn note_list_built() {
     }
     let offsets = OFFSET_READS
         .with_borrow(|log| (log.recordings > 0).then_some((log.epoch, log.reads.len())));
+    let focus_reads = crate::fast::focus::focus_reads_len();
     let built = offsets
         .zip(crate::fast::dependencies::read_log_lengths())
         .map(
             |((epoch, offsets), (entities, globals, states))| ListBuilt {
                 epoch,
                 offsets,
+                focus_reads,
                 entities,
                 globals,
                 states,
@@ -757,6 +772,7 @@ fn changed_but_for(
     };
     cx.dependencies_changed(dependencies, window.inside_notified_view())
         || offset_read_changed(window, dependencies)
+        || crate::fast::focus::focus_read_changed(window, cx, dependencies)
         || (!scrolled.is_empty()
             && dependencies.states.iter().any(|read| {
                 Some(read.version.id()) != own_state
@@ -898,17 +914,6 @@ pub(crate) fn note_animation_frame(window: &Window, view: EntityId) {
 /// Notes that an anchored element is being prepainted: it is placed against
 /// the window's edges, where a layer composited at another offset would not
 /// keep it.
-/// Notes that the layer being painted, if any, has content that hands its
-/// children's bounds to code outside it while it is prepainted (a
-/// children-prepainted listener): skipping that on composited frames would
-/// leave that code with stale bounds, so the container is kept off its
-/// layer as for an anchored element.
-pub(crate) fn note_uncarried(window: &mut Window) {
-    if COMPILED && let Some(id) = window.fast_layers.painting.as_ref().map(|p| p.id.clone()) {
-        window.fast_layers.scrolls.anchored.push(id);
-    }
-}
-
 pub(crate) fn note_anchored(window: &mut Window) {
     if COMPILED && !window.fast_layers.layers.is_empty() {
         let id = crate::fast::global_id::current(window);

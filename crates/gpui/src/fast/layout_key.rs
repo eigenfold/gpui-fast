@@ -284,6 +284,7 @@ pub(crate) fn layout_as_list_item(
     cx: &mut App,
 ) -> Size<Pixels> {
     let start = crate::fast::layers::lists::row_layout_start(window);
+    let step = crate::fast::layers::trace::layout_step(window, index);
     let size = crate::fast::layout::laying_out_list_row(window, |window| {
         if element.0.fast_element_id().is_some() {
             return element.layout_as_root(available_space, window, cx);
@@ -292,6 +293,7 @@ pub(crate) fn layout_as_list_item(
             element.layout_as_root(available_space, window, cx)
         })
     });
+    crate::fast::layers::trace::laid_out(window, index, size, step);
     crate::fast::layers::lists::note_row_layout(window, index, start);
     size
 }

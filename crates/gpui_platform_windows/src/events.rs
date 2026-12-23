@@ -6,7 +6,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::SystemServices::*,
+        System::{SystemInformation::GetTickCount, SystemServices::*},
         UI::{
             Controls::*,
             HiDpi::*,
@@ -66,6 +66,7 @@ impl DrawCoordinator {
             None
         } else {
             self.drawing.set(true);
+            crate::fast::frame_schedule::begin_draw(self);
             Some(DrawWindowGuard { coordinator: self })
         }
     }
@@ -78,6 +79,9 @@ struct DrawWindowGuard<'a> {
 impl Drop for DrawWindowGuard<'_> {
     fn drop(&mut self) {
         self.coordinator.drawing.set(false);
+        crate::fast::frame_schedule::end_draw(self.coordinator);
+        #[cfg(feature = "d3d11")]
+        crate::present_stats::note_frame_end();
     }
 }
 
@@ -111,6 +115,7 @@ impl WindowsWindowInner {
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_THEMECHANGED => self.handle_theme_changed_msg(),
             WM_PAINT => self.handle_paint_msg(handle),
+            WM_ERASEBKGND => crate::fast::resize_background::erase(self, wparam),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
@@ -353,6 +358,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        self.note_os_input();
         self.start_tracking_mouse(handle, TME_LEAVE);
         self.restore_cursor_after_hide();
 
@@ -447,6 +453,7 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.note_os_input();
         let Some(input) = handle_key_event(
             wparam,
             lparam,
@@ -491,6 +498,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+        self.note_os_input();
         let input = self.parse_char_message(wparam)?;
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
@@ -527,6 +535,7 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.note_os_input();
         unsafe { SetCapture(handle) };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -618,6 +627,7 @@ impl WindowsWindowInner {
                 .wheel_scroll_lines
                 .get(),
         };
+        self.note_os_input();
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -765,17 +775,27 @@ impl WindowsWindowInner {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
             // Japanese IME may send this message with lparam = 0, which indicates that
-            // there is no composition string.
+            // there is no composition string. A composition cancelled after the
+            // app took its text sends it too: with nothing marked, it would
+            // delete the selection of whichever input has focus by then. With
+            // text marked it is a cancel: an empty composition, not an empty
+            // result, lets the input put back what the composition replaced.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                if input_handler.marked_text_range().is_some() {
+                    input_handler.replace_and_mark_text_in_range(None, "", None);
+                }
             })?;
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
                 self.with_input_handler(|input_handler| {
-                    input_handler
-                        .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
+                    if !comp_result.is_empty() {
+                        input_handler
+                            .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
+                    } else if input_handler.marked_text_range().is_some() {
+                        input_handler.replace_and_mark_text_in_range(None, "", None);
+                    }
                 })?;
             }
             if lparam & GCS_COMPSTR.0 > 0 {
@@ -791,6 +811,9 @@ impl WindowsWindowInner {
                         pos..pos
                     });
                 self.with_input_handler(|input_handler| {
+                    if comp_string.is_empty() && input_handler.marked_text_range().is_none() {
+                        return;
+                    }
                     input_handler.replace_and_mark_text_in_range(
                         None,
                         &String::from_utf16_lossy(&comp_string),
@@ -1331,7 +1354,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if wparam.0 != 0 {
+        let reduced_motion = if wparam.0 != 0 {
             self.state.click_state.system_update(wparam.0);
             self.state
                 .border_offset
@@ -1343,10 +1366,24 @@ impl WindowsWindowInner {
                 .log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
 
-            self.system_settings().update(wparam.0);
+            self.system_settings().update(wparam.0)
         } else {
-            self.handle_system_theme_changed(handle, lparam)?;
+            let theme = self.handle_system_theme_changed(handle, lparam);
+            let anim = self.system_settings().update(0);
+            if theme.is_none() && anim.is_none() {
+                return None;
+            }
+            anim
         };
+        if let Some(reduced) = reduced_motion
+            && let Some(mut callback) = self.state.callbacks.reduce_motion_changed.take()
+        {
+            callback(reduced);
+            self.state
+                .callbacks
+                .reduce_motion_changed
+                .set(Some(callback));
+        }
 
         Some(0)
     }
@@ -1370,7 +1407,14 @@ impl WindowsWindowInner {
 
                     callback();
                     self.state.callbacks.appearance_changed.set(Some(callback));
-                    configure_dwm_dark_mode(handle, new_appearance);
+                    if !self.state.fast_teardown.destroyed() {
+                        #[cfg(feature = "d3d11")]
+                        let applied_appearance =
+                            crate::window_theme::appearance_override(new_appearance);
+                        #[cfg(not(feature = "d3d11"))]
+                        let applied_appearance = new_appearance;
+                        configure_dwm_dark_mode(handle, applied_appearance);
+                    }
                 }
             }
         }
@@ -1547,6 +1591,8 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        #[cfg(feature = "d3d11")]
+        crate::present_stats::note_frame_begin(crate::present_stats::qpc_now(), force_render);
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
@@ -1560,6 +1606,15 @@ impl WindowsWindowInner {
         crate::fast::native_tests::paint_done(handle);
 
         Some(0)
+    }
+
+    fn note_os_input(&self) {
+        #[cfg(feature = "d3d11")]
+        {
+            let qpc = crate::present_stats::qpc_now();
+            let msg_age_ms = unsafe { GetTickCount().wrapping_sub(GetMessageTime() as u32) };
+            crate::present_stats::note_input(qpc, msg_age_ms);
+        }
     }
 
     #[inline]

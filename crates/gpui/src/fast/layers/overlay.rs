@@ -134,6 +134,9 @@ impl Clone for PaintOperation {
 /// `content`, a layer's finished content scene, split into the finished
 /// scene its tiles are rasterized from and its overlay (see [`split`]).
 pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>) {
+    if !content.image_animations.is_empty() {
+        return (content, Rc::from([]));
+    }
     let Some((tiles, overlay)) = split(&content.paint_operations) else {
         return (content, Rc::from([]));
     };

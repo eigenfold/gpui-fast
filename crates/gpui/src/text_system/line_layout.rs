@@ -282,15 +282,14 @@ impl LineLayout {
             }
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
+        if x >= self.width {
+            return self.len;
         }
-
-        self.len
+        if self.width - x < x - prev_x {
+            self.len
+        } else {
+            prev_index
+        }
     }
 
     /// The x position of the character at the given index
@@ -419,7 +418,7 @@ impl LineLayout {
 
         while let Some((boundary, index, x)) = glyphs.next() {
             let byte = text.as_bytes()[index];
-            if byte == b'\n' {
+            if byte == b'\n' || byte == b' ' {
                 continue;
             }
 
@@ -661,7 +660,7 @@ pub(crate) struct LineLayoutCache {
     font_generation: Arc<AtomicUsize>,
     /// Records the generation represented by both frame caches.
     cached_font_generation: AtomicUsize,
-    pub(crate) shaping: crate::fast::text::LineShaping,
+    pub(crate) shaping: Arc<crate::fast::text::LineShaping>,
 }
 
 #[derive(Default)]
@@ -703,8 +702,17 @@ impl LineLayoutCache {
             platform_text_system,
             font_generation,
             cached_font_generation: AtomicUsize::new(cached_font_generation),
-            shaping: crate::fast::text::LineShaping::default(),
+            shaping: Arc::new(crate::fast::text::LineShaping::default()),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn frame_entry_count(&self) -> usize {
+        let st = self.state.borrow();
+        st.previous_frame.lines.len()
+            + st.previous_frame.wrapped_lines.len()
+            + st.current_frame.lines.len()
+            + st.current_frame.wrapped_lines.len()
     }
 
     pub(super) fn layout_index(&self) -> LineLayoutIndex {
@@ -1412,5 +1420,32 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_wrap_broken_word_does_not_start_next_line_with_space() {
+        let text = "abcdefghij kl";
+        let mut layout = make_layout(
+            text.char_indices()
+                .map(|(ix, _)| glyph_at(ix as f32 * 10., ix))
+                .collect(),
+        );
+        layout.width = px(130.);
+        layout.len = text.len();
+        assert_eq!(
+            layout
+                .compute_wrap_boundaries(text, px(50.), None, &mut WrapScratch::default())
+                .as_slice(),
+            &[
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 5,
+                },
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 11,
+                },
+            ],
+        );
     }
 }

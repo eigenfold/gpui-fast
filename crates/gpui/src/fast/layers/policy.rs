@@ -185,6 +185,52 @@ pub(crate) fn decide(
     content_size: Size<Pixels>,
     scroll_offset: Point<Pixels>,
 ) -> Decision {
+    let decision = decide_inner(window, cx, id, bounds, content_size, scroll_offset);
+    DECISIONS.with(|d| {
+        let mut counts = d.get();
+        counts[decision as usize] += 1;
+        d.set(counts);
+    });
+    decision
+}
+
+thread_local! {
+    static WHY: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
+}
+
+fn why(reason: usize) {
+    WHY.with(|w| {
+        let mut counts = w.get();
+        counts[reason] += 1;
+        w.set(counts);
+    });
+}
+
+/// marklore: why containers were drawn without a layer: inactive, inside a
+/// layer, not scrolled, demoted, jumped, owner animating, too big, ineligible,
+/// not promoted yet, demoted now.
+pub fn bypass_reasons() -> [u64; 10] {
+    WHY.with(|w| w.get())
+}
+
+thread_local! {
+    static DECISIONS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// marklore: how many times scroll containers were drawn without a layer,
+/// painted into one, or composited from one (`Decision` order), for profiling.
+pub fn decision_counts() -> [u64; 3] {
+    DECISIONS.with(|d| d.get())
+}
+
+fn decide_inner(
+    window: &mut Window,
+    cx: &mut App,
+    id: &GlobalElementId,
+    bounds: Bounds<Pixels>,
+    content_size: Size<Pixels>,
+    scroll_offset: Point<Pixels>,
+) -> Decision {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(decision) = window.fast_layers.forced_decision {
         return decision;
@@ -193,12 +239,14 @@ pub(crate) fn decide(
     drop_layers_on_resize(window);
     // A scroll container inside a layer is painted into it (spec §6.6).
     if !super::active(window, cx) || window.fast_layers.painting.is_some() {
+        why(if !super::active(window, cx) { 0 } else { 1 });
         return Decision::Bypass;
     }
     let frame = window.fast_layers.frame;
     let noted = invalidate::scrolled(window, id);
     if !window.fast_layers.layers.contains_key(id) {
         if !noted {
+            why(2);
             return Decision::Bypass;
         }
         let key = LayerKey(window.fast_layers.next_key);
@@ -230,7 +278,8 @@ pub(crate) fn decide(
     let leapt = policy
         .last_offset
         .is_some_and(|last| leaps(last, scroll_offset, bounds.size));
-    let streak = if !scrolled || leapt {
+    let suppress_edit_promote = layer.record.is_none() && layer.rows.content_changed;
+    let streak = if !scrolled || leapt || suppress_edit_promote {
         0
     } else if policy
         .last_scrolled_frame
@@ -276,18 +325,21 @@ pub(crate) fn decide(
     let mut handles_input = false;
     let mut owner_animating = false;
     let decision = match &layer.record {
-        _ if demoted_until.is_some() => Decision::Bypass,
-        _ if jumped => Decision::Bypass,
+        _ if demoted_until.is_some() => { why(3); Decision::Bypass }
+        _ if jumped => { why(4); Decision::Bypass }
         _ if invalidate::owner_animating(window, id) => {
             owner_animating = true;
+            why(5);
             Decision::Bypass
         }
         Some(record) if !replayed && !fits(window, record) => {
+            why(6);
             demote = true;
             Decision::Bypass
         }
         Some(record) if !eligible(window, id, policy, record) => {
             ineligible = true;
+            why(7);
             let paint = &record.paint_range;
             handles_input = paint.start.input_handlers_index != paint.end.input_handlers_index;
             Decision::Bypass
@@ -343,7 +395,7 @@ pub(crate) fn decide(
         {
             Decision::Repaint
         }
-        None => Decision::Bypass,
+        None => { why(8); Decision::Bypass }
     };
     let elapsed = frame.saturating_sub(policy.last_seen_frame).min(16) as u32;
     let mut history = policy
@@ -359,7 +411,7 @@ pub(crate) fn decide(
         };
         demote |= history.count_ones() >= changed_frames;
     }
-    let decision = if demote { Decision::Bypass } else { decision };
+    let decision = if demote { why(9); Decision::Bypass } else { decision };
 
     let starting_cache = decision == Decision::Repaint && layer.record.is_none();
     let owner = invalidate::owner_view(window);

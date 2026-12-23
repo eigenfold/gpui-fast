@@ -18,6 +18,7 @@ pub(crate) mod reuse;
 pub mod scene;
 pub(crate) mod scroll_to_bottom;
 pub(crate) mod tiles;
+pub mod trace;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod verify;
 pub(crate) mod wheel;

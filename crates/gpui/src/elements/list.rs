@@ -75,6 +75,14 @@ pub(crate) struct StateInner {
     pub(crate) follow_state: FollowState,
     pub(crate) version: crate::fast::dependencies::StateVersion,
     pub(crate) fast_measure: crate::fast::list_measure::DeferredMeasure,
+    /// marklore: bumped whenever items are reset or spliced so relative scroll deltas stay valid.
+    pub(crate) structure_gen: u64,
+    /// marklore: bumped on content edits (`reset`, `splice`, `remeasure`), not scroll-only calls.
+    pub(crate) content_gen: u64,
+    /// marklore: index range of items laid out in the most recent prepaint.
+    pub(crate) last_laid_out_range: Range<usize>,
+    /// marklore: index range of items held by the list's layer (visible + overscan).
+    pub(crate) last_retained_range: Range<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -194,7 +202,7 @@ pub enum ListMeasuringBehavior {
 }
 
 impl ListMeasuringBehavior {
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         match self {
             ListMeasuringBehavior::Measure(has_measured) => *has_measured = false,
             ListMeasuringBehavior::Visible => {}
@@ -216,6 +224,7 @@ struct LayoutItemsResponse {
     max_item_width: Pixels,
     scroll_top: ListOffset,
     item_layouts: VecDeque<ItemLayout>,
+    visible_range: Range<usize>,
 }
 
 struct ItemLayout {
@@ -295,6 +304,8 @@ impl ListItem {
 pub(crate) struct ListItemSummary {
     pub(crate) count: usize,
     pub(crate) fast_unrendered: crate::fast::list_measure::Unrendered,
+    /// marklore: unmeasured items without a size hint.
+    pub(crate) unknown_count: usize,
     pub(crate) height: Pixels,
     has_focus_handles: bool,
     pub(crate) has_unknown_height: bool,
@@ -330,6 +341,10 @@ impl ListState {
             follow_state: FollowState::default(),
             version: crate::fast::dependencies::StateVersion::default(),
             fast_measure: crate::fast::list_measure::DeferredMeasure::default(),
+            structure_gen: 0,
+            content_gen: 0,
+            last_laid_out_range: 0..0,
+            last_retained_range: 0..0,
         })))
     }
 
@@ -374,6 +389,19 @@ impl ListState {
         self
     }
 
+    /// marklore: pre-populate unmeasured items with per-item height hints so the
+    /// scrollbar thumb starts near its true position and idle measuring still
+    /// refines every item to its exact layout height.
+    pub fn with_item_height_hints(self, heights: impl IntoIterator<Item = Pixels>) -> Self {
+        self.apply_item_height_hints(heights);
+        self
+    }
+
+    /// marklore: pre-populate unmeasured items without a hint with per-item height hints.
+    pub fn set_item_height_hints(&self, heights: impl IntoIterator<Item = Pixels>) {
+        self.apply_item_height_hints(heights);
+    }
+
     /// Reset this instantiation of the list state.
     ///
     /// Note that this will cause scroll events to be dropped until the next paint.
@@ -392,6 +420,8 @@ impl ListState {
         let mut state = self.0.borrow_mut();
         let state = &mut *state;
         crate::fast::dependencies::StateVersion::bump(&state.version);
+        state.structure_gen = state.structure_gen.wrapping_add(1);
+        state.content_gen = state.content_gen.wrapping_add(1);
         crate::fast::list_measure::forget_reveal(state);
         if let Some(size_hint) = size_hint {
             crate::fast::list_height_hint::set(state, size_hint.height);
@@ -399,9 +429,47 @@ impl ListState {
         let size_hint = crate::fast::list_height_hint::size_hint(state);
         state.reset = true;
         state.measuring_behavior.reset();
+        state.fast_measure.idle_next = None;
+        state.fast_measure.idle_settled = None;
+        state.fast_measure.idle_lookahead_settled = None;
+        state.fast_measure.live_resize_dirty = false;
+        state.last_laid_out_range = 0..0;
+        state.last_retained_range = 0..0;
         state.set_scroll_anchor(None, crate::fast::layers::lists::Scroll::Jump);
         state.scrollbar_drag_start_height = None;
         state.items = Self::unmeasured_items(count, size_hint);
+    }
+
+    fn apply_item_height_hints(&self, heights: impl IntoIterator<Item = Pixels>) {
+        let mut state = self.0.borrow_mut();
+        crate::fast::dependencies::StateVersion::bump(&state.version);
+        let mut heights = heights.into_iter();
+        let new_items = state
+            .items
+            .iter()
+            .map(|item| {
+                let hint_h = heights.next();
+                match item {
+                    ListItem::Measured { .. } => item.clone(),
+                    ListItem::Unmeasured {
+                        size_hint: Some(_), ..
+                    } => item.clone(),
+                    ListItem::Unmeasured {
+                        size_hint: None,
+                        focus_handle,
+                    } => ListItem::Unmeasured {
+                        size_hint: hint_h.map(|h| size(px(0.), h.max(px(0.)))),
+                        focus_handle: focus_handle.clone(),
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut tree = SumTree::default();
+        tree.extend(new_items, ());
+        state.items = tree;
+        state.fast_measure.idle_next = None;
+        state.fast_measure.idle_settled = None;
+        state.fast_measure.idle_lookahead_settled = None;
     }
 
     /// Remeasure all items while preserving proportional scroll position.
@@ -427,6 +495,7 @@ impl ListState {
     fn remeasure_items_with_scroll_anchor(&self, range: Range<usize>, mode: ScrollAnchorMode) {
         let state = &mut *self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
+        state.content_gen = state.content_gen.wrapping_add(1);
 
         if let Some(anchor) = state.scroll_anchor.as_mut()
             && range.contains(&anchor.position.item_ix)
@@ -473,6 +542,9 @@ impl ListState {
         };
         state.items = new_items;
         state.measuring_behavior.reset();
+        state.fast_measure.idle_next = None;
+        state.fast_measure.idle_settled = None;
+        state.fast_measure.idle_lookahead_settled = None;
     }
 
     /// The number of items in this list.
@@ -517,6 +589,13 @@ impl ListState {
     ) {
         let state = &mut *self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
+        state.structure_gen = state.structure_gen.wrapping_add(1);
+        state.content_gen = state.content_gen.wrapping_add(1);
+        state.fast_measure.idle_next = None;
+        state.fast_measure.idle_settled = None;
+        state.fast_measure.idle_lookahead_settled = None;
+        state.last_laid_out_range = 0..0;
+        state.last_retained_range = 0..0;
         crate::fast::list_measure::forget_reveal(state);
 
         let mut spliced_count = 0;
@@ -870,6 +949,245 @@ impl ListState {
         self.0.borrow().last_layout_bounds.unwrap_or_default()
     }
 
+    /// quiet.md 0081: change how much is rendered beyond the visible area (see
+    /// `new`). Dragging a scrollbar thumb across a long list lands somewhere
+    /// new every frame, and laying out rows nobody sees there is most of the
+    /// frame; with none, only the visible rows are laid out.
+    pub fn set_overdraw(&self, overdraw: Pixels) {
+        self.0.borrow_mut().overdraw = overdraw;
+    }
+
+    /// marklore: scroll by `distance` as the list's own wheel listener does,
+    /// noting the scroll for the scroll layer and notifying `view`, the view
+    /// that painted the list. A smooth-scroll frame moved this way is a frame
+    /// that only scrolled: the rows the layer holds are composited at the
+    /// new offset instead of being rendered and painted again.
+    pub fn scroll_by_as_wheel(
+        &self,
+        distance: Pixels,
+        view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if distance == px(0.) {
+            return;
+        }
+        self.scroll_by(distance);
+        let version = self.0.borrow().version.clone();
+        let placement = crate::fast::layers::invalidate::list_placement(window, &version);
+        crate::fast::layers::invalidate::note_list_scrolled(window, &version, placement, view);
+        cx.notify(view);
+    }
+
+    /// quiet.md 0007: (scroll offset, content height, viewport height) for a
+    /// scrollbar. Only items that have been on screen are measured, so every
+    /// other one counts at the average measured height.
+    pub fn estimated_scroll_metrics(&self) -> (Pixels, Pixels, Pixels) {
+        let state = self.0.borrow();
+        crate::fast::layers::invalidate::note_offset_read(&state.version);
+        let bounds = state.last_layout_bounds.unwrap_or_default();
+        let padding = state.last_padding.unwrap_or_default();
+        let total = state.items.summary();
+        let avg = state.average_item_height();
+        let top = state.logical_scroll_top();
+        let offset = state.estimated_offset_at(&top, avg);
+        let content =
+            total.height + avg * total.unknown_count as f32 + padding.top + padding.bottom;
+        (offset, content, bounds.size.height)
+    }
+
+    /// marklore: returns `(delta_since_prev, current_top, current_gen)`.
+    /// Computes the scroll distance between `prev` and the current scroll top
+    /// within the same `SumTree` snapshot so height changes strictly above
+    /// both positions cancel out. Returns `None` if the list structure was
+    /// spliced or reset since `prev_gen`.
+    pub fn scroll_delta_from(&self, prev: ListOffset, prev_gen: u64) -> (Option<Pixels>, ListOffset, u64) {
+        self.scroll_delta_from_inner(prev, prev_gen, true)
+    }
+
+    /// Same as [`Self::scroll_delta_from`] without recording an offset read
+    /// dependency on the calling retained view (for container-owner snapshots).
+    pub fn scroll_delta_from_untracked(&self, prev: ListOffset, prev_gen: u64) -> (Option<Pixels>, ListOffset, u64) {
+        self.scroll_delta_from_inner(prev, prev_gen, false)
+    }
+
+    fn scroll_delta_from_inner(&self, prev: ListOffset, prev_gen: u64, track: bool) -> (Option<Pixels>, ListOffset, u64) {
+        let state = self.0.borrow();
+        if track {
+            crate::fast::layers::invalidate::note_offset_read(&state.version);
+        }
+        let curr = state.logical_scroll_top();
+        let curr_gen = state.structure_gen;
+        let count = state.items.summary().count;
+        if prev_gen != curr_gen || prev.item_ix > count {
+            return (None, curr, curr_gen);
+        }
+        let avg = state.average_item_height();
+        let mut delta = state.estimated_offset_at(&curr, avg) - state.estimated_offset_at(&prev, avg);
+        let ord = (curr.item_ix, curr.offset_in_item)
+            .partial_cmp(&(prev.item_ix, prev.offset_in_item));
+        match ord {
+            Some(std::cmp::Ordering::Greater) if delta <= px(0.) => {
+                delta = curr.offset_in_item.max(px(1.));
+            }
+            Some(std::cmp::Ordering::Less) if delta >= px(0.) => {
+                delta = (-prev.offset_in_item).min(px(-1.));
+            }
+            Some(std::cmp::Ordering::Equal) => delta = px(0.),
+            _ => {}
+        }
+        (Some(delta), curr, curr_gen)
+    }
+
+    /// marklore: measure the items not yet shown in later frames, a few
+    /// milliseconds of layout a frame, so that the list's height, and the
+    /// scrollbar, become exact soon after it opens or its width changes
+    /// instead of moving as each new part of it comes on screen.
+    pub fn measure_in_idle_frames(self) -> Self {
+        self.0.borrow_mut().fast_measure.idle_on = true;
+        self
+    }
+
+    /// marklore: stop measuring in idle frames while `paused` (a smooth
+    /// scroll is under way, whose frames should do nothing else).
+    pub fn pause_idle_measure(&self, paused: bool) {
+        self.0.borrow_mut().fast_measure.idle_paused = paused;
+    }
+
+    /// marklore: keep offscreen height estimates across width changes during a
+    /// live divider resize and invalidate heights once on release, at the first
+    /// layout with the final width.
+    pub fn set_live_resize(&self, active: bool) {
+        self.0.borrow_mut().fast_measure.live_resize = active;
+    }
+
+    /// marklore: index range of items laid out in the most recent prepaint.
+    pub fn laid_out_item_range(&self) -> Range<usize> {
+        self.0.borrow().last_laid_out_range.clone()
+    }
+
+    /// marklore: index range of items retained in the list layer (visible plus overscan).
+    pub fn retained_item_range(&self) -> Range<usize> {
+        self.0.borrow().last_retained_range.clone()
+    }
+
+    /// marklore: how many items remain to be measured in idle frames.
+    pub fn idle_unmeasured(&self) -> usize {
+        crate::fast::list_measure::idle_remaining(&self.0.borrow())
+    }
+
+    /// marklore: whether unmeasured items remain in the idle lookahead window.
+    pub fn has_idle_lookahead(&self) -> bool {
+        crate::fast::list_measure::has_idle_lookahead(&self.0.borrow())
+    }
+
+    /// marklore: the window `y` of item `ix`'s top and its height, above or
+    /// below the viewport too, from the heights the list knows; `None` when
+    /// an item between it and the scroll top, or the item itself, has no
+    /// known height yet.
+    pub fn item_span(&self, ix: usize) -> Option<(Pixels, Pixels)> {
+        self.item_span_inner(ix, true)
+    }
+
+    fn item_span_inner(&self, ix: usize, track: bool) -> Option<(Pixels, Pixels)> {
+        let state = self.0.borrow();
+        if track {
+            crate::fast::layers::invalidate::note_offset_read(&state.version);
+        }
+        if ix >= state.items.summary().count {
+            return None;
+        }
+        let bounds = state.last_layout_bounds?;
+        let top = state.logical_scroll_top();
+        let mut cursor = state.items.cursor::<ListItemSummary>(());
+        let to_top: ListItemSummary = cursor.summary(&Count(top.item_ix), Bias::Right);
+        let mut cursor = state.items.cursor::<ListItemSummary>(());
+        let to_ix: ListItemSummary = cursor.summary(&Count(ix), Bias::Right);
+        if to_top.unknown_count != to_ix.unknown_count {
+            return None;
+        }
+        let height = cursor.item()?.size_hint()?.height;
+        Some((bounds.top() + to_ix.height - to_top.height - top.offset_in_item, height))
+    }
+
+    /// Snap item top to the window device-pixel grid to match list scroll-layer painting.
+    pub fn item_span_snapped(&self, ix: usize, scale_factor: f32) -> Option<(Pixels, Pixels)> {
+        Self::snap_span(self.item_span_inner(ix, true), scale_factor)
+    }
+
+    /// Same as [`Self::item_span_snapped`] without recording an offset read
+    /// dependency on the calling retained view (for container-owner snapshots).
+    pub fn item_span_snapped_untracked(&self, ix: usize, scale_factor: f32) -> Option<(Pixels, Pixels)> {
+        Self::snap_span(self.item_span_inner(ix, false), scale_factor)
+    }
+
+    fn snap_span(span: Option<(Pixels, Pixels)>, scale_factor: f32) -> Option<(Pixels, Pixels)> {
+        let (y, h) = span?;
+        let y = if scale_factor > 0.0 {
+            px((f32::from(y) * scale_factor).round() / scale_factor)
+        } else {
+            y
+        };
+        Some((y, h))
+    }
+
+    /// quiet.md 0007: scroll so the estimated `offset` (see
+    /// `estimated_scroll_metrics`) is at the top of the viewport.
+    pub fn scroll_to_estimated_offset(&self, offset: Pixels) {
+        let top = {
+            let state = self.0.borrow();
+            let total = state.items.summary();
+            let count = total.count;
+            if count == 0 || offset <= px(0.) {
+                ListOffset::default()
+            } else if total.unknown_count == 0 {
+                if offset >= total.height {
+                    ListOffset {
+                        item_ix: count,
+                        offset_in_item: px(0.),
+                    }
+                } else {
+                    let mut cursor = state.items.cursor::<ListItemSummary>(());
+                    cursor.seek(&Height(offset), Bias::Right);
+                    let item_ix = cursor.start().count;
+                    let item_top = cursor.start().height;
+                    let h = cursor
+                        .item()
+                        .and_then(|item| item.size_hint())
+                        .map_or(px(0.), |s| s.height);
+                    ListOffset {
+                        item_ix,
+                        offset_in_item: (offset - item_top).max(px(0.)).min(h),
+                    }
+                }
+            } else {
+                let avg = state.average_item_height();
+                let mut y = px(0.);
+                let mut top = ListOffset::default();
+                for (ix, item) in state.items.iter().enumerate() {
+                    let h = item.size_hint().map_or(avg, |s| s.height);
+                    if y + h > offset || ix + 1 == count {
+                        top = ListOffset {
+                            item_ix: ix,
+                            offset_in_item: (offset - y).max(px(0.)).min(h),
+                        };
+                        break;
+                    }
+                    y += h;
+                }
+                top
+            }
+        };
+        // A scrollbar's thumb moves the list a little each frame, so it counts
+        // toward drawing the list from a layer, as a wheel's scroll does.
+        crate::fast::layers::lists::note_scroll_anchor(
+            &self.0.borrow(),
+            Some(top),
+            crate::fast::layers::lists::Scroll::Continuous,
+        );
+        self.scroll_to(top);
+    }
+
     /// Returns whether the item is entirely above the viewport, or `None` if
     /// the list has not measured enough layout to know.
     ///
@@ -925,6 +1243,28 @@ fn replace_item_range(
 }
 
 impl StateInner {
+    fn estimated_offset_at(&self, pos: &ListOffset, avg: Pixels) -> Pixels {
+        let mut cursor = self.items.cursor::<ListItemSummary>(());
+        let before: ListItemSummary = cursor.summary(&Count(pos.item_ix), Bias::Right);
+        // marklore: an item waiting to be measured again keeps its last
+        // height in `height` already; only items of unknown height count at
+        // the average (counting every unmeasured one there counted those
+        // twice).
+        before.height + avg * before.unknown_count as f32 + pos.offset_in_item
+    }
+
+    pub(crate) fn average_item_height(&self) -> Pixels {
+        // marklore: over every item whose height is known (measured, or
+        // its last measurement while it waits to be measured again).
+        let total = self.items.summary();
+        let known = total.count - total.unknown_count;
+        if known == 0 {
+            px(24.)
+        } else {
+            total.height / known as f32
+        }
+    }
+
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
         let height = self
@@ -1172,6 +1512,7 @@ impl StateInner {
         }
         let mut provisional = false;
         let mut rendered_focused_item = false;
+        let mut visible_range: Option<Range<usize>> = None;
 
         let available_item_space = size(
             available_width.map_or(AvailableSpace::MaxContent, |width| {
@@ -1191,6 +1532,12 @@ impl StateInner {
             }
 
             let item_index = scroll_top.item_ix + ix;
+            if visible_height < available_height {
+                visible_range = Some(match visible_range {
+                    Some(r) => r.start.min(item_index)..r.end.max(item_index + 1),
+                    None => item_index..item_index + 1,
+                });
+            }
             let (size, ready) = if (visible_height >= available_height
                 || crate::fast::layers::lists::keeps_row(
                     window,
@@ -1268,10 +1615,12 @@ impl StateInner {
         if !provisional && backfill > -scroll_top.offset_in_item {
             let forward_layout_count = item_layouts.len();
             let forward_focused = rendered_focused_item;
+            let mut upward_start = None;
             while backfill > px(0.) {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
                     let item_index = cursor.start().0;
+                    upward_start = Some(item_index);
                     let mut element = render_item(item_index, window, cx);
                     let element_size = crate::fast::layout_key::layout_as_list_item(
                         &mut element,
@@ -1304,6 +1653,12 @@ impl StateInner {
                 item_layouts.drain(..item_layouts.len() - forward_layout_count);
                 rendered_focused_item = forward_focused;
             } else {
+                if let Some(start) = upward_start {
+                    visible_range = Some(match visible_range {
+                        Some(r) => r.start.min(start)..r.end,
+                        None => start..scroll_top.item_ix,
+                    });
+                }
                 scroll_top = ListOffset {
                     item_ix: cursor.start().0,
                     offset_in_item: -backfill,
@@ -1408,6 +1763,7 @@ impl StateInner {
             max_item_width,
             scroll_top,
             item_layouts,
+            visible_range: visible_range.unwrap_or(0..0),
         }
     }
 
@@ -1457,9 +1813,11 @@ impl StateInner {
                         item.index,
                         &mut item_origin,
                     );
+                    let step = crate::fast::layers::trace::step(window);
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         item.element.prepaint_at(item_origin, window, cx);
                     });
+                    crate::fast::layers::trace::prepainted(window, item.index, step);
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
                         && autoscroll
@@ -1734,22 +2092,38 @@ impl Element for List {
                 .map(|(last_bounds, last_padding)| {
                     last_bounds.size.width - last_padding.along(Axis::Horizontal)
                 });
-        if last_item_width
-            .is_none_or(|width| width != bounds.size.width - padding.along(Axis::Horizontal))
-            && !crate::fast::list_measure::defers_width_change(state)
+        let new_item_width = bounds.size.width - padding.along(Axis::Horizontal);
+        let width_changed = last_item_width.is_none_or(|width| width != new_item_width);
+        let deferred_resize_due =
+            !state.fast_measure.live_resize && state.fast_measure.live_resize_dirty;
+        if (width_changed || deferred_resize_due)
+            && !crate::fast::list_measure::skips_width_invalidation(state)
         {
-            let new_items = SumTree::from_iter(
-                state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: crate::fast::list_height_hint::size_hint(state),
-                    focus_handle: item.focus_handle(),
-                }),
-                (),
-            );
+            state.fast_measure.live_resize_dirty = false;
+            if !crate::fast::list_measure::defers_width_change(state) {
+                let keep_hints = last_item_width.is_none() || state.fast_measure.idle_on;
+                let default_hint = crate::fast::list_height_hint::size_hint(state);
+                let new_items = SumTree::from_iter(
+                    state.items.iter().map(|item| ListItem::Unmeasured {
+                        size_hint: if keep_hints {
+                            item.size_hint().or(default_hint)
+                        } else {
+                            default_hint
+                        },
+                        focus_handle: item.focus_handle(),
+                    }),
+                    (),
+                );
 
-            state.items = new_items;
-            state.measuring_behavior.reset();
+                state.items = new_items;
+                state.measuring_behavior.reset();
+                state.fast_measure.idle_next = None;
+                state.fast_measure.idle_settled = None;
+                state.fast_measure.idle_lookahead_settled = None;
+            }
         }
 
+        crate::fast::layers::trace::begin_list(state, bounds);
         crate::fast::layers::lists::begin_list(window, cx, state, bounds);
         let mut autoscroll = true;
         crate::fast::list_measure::begin_prepaint(
@@ -1760,6 +2134,7 @@ impl Element for List {
             window,
             cx,
         );
+        let prepaint_t0 = std::time::Instant::now();
         let layout = loop {
             match state.prepaint_items(
                 bounds,
@@ -1779,18 +2154,28 @@ impl Element for List {
                 }
             }
         };
-        crate::fast::layers::lists::end_list(
+        let (overscan_measured, retained_range) = crate::fast::layers::lists::end_list(
             window,
             cx,
             state,
             &mut self.render_item,
             bounds,
             padding,
+            prepaint_t0,
         );
+        crate::fast::list_measure::record_measured_items(state, overscan_measured, cx);
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
-        crate::fast::list_measure::end_prepaint(state, window);
+        state.last_laid_out_range = layout.visible_range.clone();
+        state.last_retained_range = match retained_range {
+            Some(retain) if !retain.is_empty() => {
+                retain.start.min(layout.visible_range.start)..retain.end.max(layout.visible_range.end)
+            }
+            _ => layout.visible_range.clone(),
+        };
+        crate::fast::layers::trace::end_list(state, &layout.scroll_top);
+        crate::fast::list_measure::end_prepaint(state, self.state.clone(), window);
         ListPrepaintState { hitbox, layout }
     }
 
@@ -1830,6 +2215,7 @@ impl Element for List {
             }
         });
 
+        crate::fast::layers::trace::begin_list_paint(&self.state);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             crate::fast::layers::lists::begin_paint_list(window, cx, &self.state);
             for item in &mut prepaint.layout.item_layouts {
@@ -1837,11 +2223,16 @@ impl Element for List {
                     window,
                     cx,
                     Some(item.index),
-                    |window, cx| item.element.paint(window, cx),
+                    |window, cx| {
+                        let step = crate::fast::layers::trace::step(window);
+                        item.element.paint(window, cx);
+                        crate::fast::layers::trace::painted(window, item.index, step);
+                    },
                 );
             }
             crate::fast::layers::lists::end_paint_list(window, cx, &self.state);
         });
+        crate::fast::layers::trace::end_list_paint(&self.state);
     }
 }
 
@@ -1875,6 +2266,7 @@ impl sum_tree::Item for ListItem {
             } => ListItemSummary {
                 count: 1,
                 fast_unrendered: crate::fast::list_measure::Unrendered(1),
+                unknown_count: usize::from(size_hint.is_none()),
                 height: if let Some(size) = size_hint {
                     size.height
                 } else {
@@ -1888,6 +2280,7 @@ impl sum_tree::Item for ListItem {
             } => ListItemSummary {
                 count: 1,
                 fast_unrendered: crate::fast::list_measure::Unrendered(0),
+                unknown_count: 0,
                 height: size.height,
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: false,
@@ -1907,6 +2300,7 @@ impl sum_tree::ContextLessSummary for ListItemSummary {
             &mut self.fast_unrendered,
             &summary.fast_unrendered,
         );
+        self.unknown_count += summary.unknown_count;
         self.height += summary.height;
         self.has_focus_handles |= summary.has_focus_handles;
         self.has_unknown_height |= summary.has_unknown_height;
@@ -4241,5 +4635,138 @@ mod test {
             .w_full()
             .h_full()
         }
+    }
+
+    #[gpui::test]
+    fn test_live_resize_invalidates_once_in_first_final_prepaint(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, ListAlignment::Top, px(0.)).measure_all();
+        state.0.borrow_mut().fast_measure.budget = std::time::Duration::ZERO;
+        let renders = Rc::new(Cell::new(0usize));
+        let draw_at = |w: f32, state: &ListState, renders: &Rc<Cell<usize>>, cx: &mut VisualTestContext| {
+            let r = renders.clone();
+            cx.draw(point(px(0.), px(0.)), size(px(w), px(100.)), |_, cx| {
+                let r = r.clone();
+                cx.new(|_| TestView {
+                    state: state.clone(),
+                    padding: [0.; 2],
+                    render_item: Rc::new(move |_| {
+                        r.set(r.get() + 1);
+                        div().h(px(20.)).w_full().into_any()
+                    }),
+                })
+                .into_any_element()
+            });
+        };
+
+        // Initial measure_all pass measures all 20 items.
+        draw_at(200., &state, &renders, cx);
+        assert_eq!(state.0.borrow().items.summary().fast_unrendered.0, 0);
+
+        // Live drag width changes preserve offscreen measured heights.
+        state.set_live_resize(true);
+        draw_at(161., &state, &renders, cx);
+        assert!(state.0.borrow().fast_measure.live_resize_dirty);
+        let unrendered_after_drag = state.0.borrow().items.summary().fast_unrendered.0;
+        assert!(unrendered_after_drag < 20);
+
+        // Releasing live resize does not invalidate immediately before final layout.
+        state.set_live_resize(false);
+        assert_eq!(state.0.borrow().items.summary().fast_unrendered.0, unrendered_after_drag);
+        assert!(state.0.borrow().fast_measure.live_resize_dirty);
+
+        // First layout at the rounded final width (160 != 161) invalidates once.
+        renders.set(0);
+        draw_at(160., &state, &renders, cx);
+        assert!(!state.0.borrow().fast_measure.live_resize_dirty);
+        assert_eq!(state.0.borrow().items.summary().fast_unrendered.0, 15);
+        assert_eq!(renders.get(), 5);
+
+        // Also works when final width matches the last drag width.
+        draw_at(160., &state, &renders, cx);
+        state.0.borrow_mut().fast_measure.next = None;
+        state.set_live_resize(true);
+        draw_at(140., &state, &renders, cx);
+        state.set_live_resize(false);
+        assert!(state.0.borrow().fast_measure.live_resize_dirty);
+        draw_at(140., &state, &renders, cx);
+        assert!(!state.0.borrow().fast_measure.live_resize_dirty);
+        assert_eq!(state.0.borrow().items.summary().fast_unrendered.0, 15);
+    }
+
+    #[gpui::test]
+    fn test_laid_out_item_range_bounds_tall_list(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20_000, ListAlignment::Top, px(20.));
+        draw_list(
+            &state,
+            100.,
+            |ix| div().h(px(if ix == 0 { 500. } else { 20. })).w_full().into_any(),
+            cx,
+        );
+        assert_eq!(state.laid_out_item_range(), 0..1);
+    }
+
+    #[gpui::test]
+    fn test_idle_measure_skips_hinted_items_on_large_list_and_refines_small_list(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+
+        // Large list (> 256) with height hints: no offscreen idle measurement churn.
+        let large = ListState::new(300, ListAlignment::Top, px(0.))
+            .measure_in_idle_frames()
+            .with_item_height_hints(std::iter::repeat_n(px(20.), 300));
+        let renders = Rc::new(Cell::new(0usize));
+        draw_list(
+            &large,
+            100.,
+            {
+                let r = renders.clone();
+                move |_| {
+                    r.set(r.get() + 1);
+                    div().h(px(20.)).w_full().into_any()
+                }
+            },
+            cx,
+        );
+        assert_eq!(large.idle_unmeasured(), 0);
+        assert!(renders.get() <= 10, "only visible items should render, got {}", renders.get());
+        assert!(large.0.borrow().fast_measure.idle_next.is_none());
+
+        // Small list (<= 256) with height hints: still refines unrendered items to exact heights.
+        let small = ListState::new(12, ListAlignment::Top, px(0.))
+            .measure_in_idle_frames()
+            .with_item_height_hints(std::iter::repeat_n(px(20.), 12));
+        small.0.borrow_mut().fast_measure.budget = std::time::Duration::from_secs(1);
+        draw_list(
+            &small,
+            100.,
+            |_| div().h(px(20.)).w_full().into_any(),
+            cx,
+        );
+        assert_eq!(small.0.borrow().items.summary().fast_unrendered.0, 0);
+        assert_eq!(small.idle_unmeasured(), 0);
+    }
+
+    #[gpui::test]
+    fn test_item_span_snapped_and_laid_out_range_when_scroll_layer_keeps_rows(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
+        assert_eq!(state.laid_out_item_range(), 0..5);
+
+        // Enable scroll layer reuse and scroll by a fractional pixel amount.
+        state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(3.3) });
+        draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
+        assert_eq!(state.laid_out_item_range(), 1..6);
+
+        let (raw_y, h) = state.item_span(2).unwrap();
+        let (snap_y, snap_h) = state.item_span_snapped(2, 2.0).unwrap();
+        assert_eq!(h, px(20.));
+        assert_eq!(snap_h, px(20.));
+        assert_eq!(snap_y, px((f32::from(raw_y) * 2.0).round() / 2.0));
     }
 }

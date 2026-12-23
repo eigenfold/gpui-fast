@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "test-support"))]
+use crate::{AtlasMemStats, PlatformTextMemStats, WindowGpuMemStats};
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -12,20 +14,20 @@ use crate::{
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels, Scene, Shadow,
-    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    GlyphId, GpuSpecs, Hsla, ImageAnimation, ImageId, ImageRepeat, InputHandler, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels,
+    Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle,
+    Style, SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap,
+    Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
-    prelude::*, px, rems, size, transparent_black,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, image_frame_at,
+    point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -519,22 +521,19 @@ pub(crate) struct FocusRef {
 impl FocusId {
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
-        window.focus == Some(*self)
+        crate::fast::focus::is_focused(*self, window)
     }
 
     /// Obtains whether the element associated with this handle contains the focused
     /// element or is itself focused.
     pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        window
-            .focused(cx)
-            .is_some_and(|focused| self.contains(focused.id, window))
+        crate::fast::focus::contains_focused(*self, window, cx)
     }
 
     /// Obtains whether the element associated with this handle is contained within the
     /// focused element or is itself focused.
     pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
-        let focused = window.focused(cx);
-        focused.is_some_and(|focused| focused.id.contains(*self, window))
+        crate::fast::focus::within_focused(*self, window, cx)
     }
 
     /// Obtains whether this handle contains the given handle in the most recently rendered frame.
@@ -1077,6 +1076,10 @@ pub(crate) struct Frame {
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
+    pub(crate) prepaint_listeners: Vec<(
+        Rc<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App)>,
+        Vec<Bounds<Pixels>>,
+    )>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
@@ -1098,6 +1101,7 @@ pub(crate) struct PrepaintStateIndex {
     pub(crate) hitboxes_index: usize,
     pub(crate) tooltips_index: usize,
     pub(crate) deferred_draws_index: usize,
+    pub(crate) prepaint_listeners_index: usize,
     pub(crate) dispatch_tree_index: usize,
     pub(crate) accessed_element_states_index: usize,
     pub(crate) line_layout_index: LineLayoutIndex,
@@ -1140,6 +1144,7 @@ impl Frame {
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
+            prepaint_listeners: Vec::new(),
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
@@ -1175,6 +1180,7 @@ impl Frame {
         crate::fast::composition::SurfaceInput::clear(&mut self.fast_composition_input);
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
+        self.prepaint_listeners.clear();
         self.tab_stops.clear();
         crate::fast::retained::RetainedSubtrees::clear(&mut self.retained);
         self.focus = None;
@@ -1472,6 +1478,28 @@ enum InputModality {
     Touch,
 }
 
+/// Window and GPU memory statistics for diagnostics/tests.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct WindowMemStats {
+    /// Number of retained view records in the last frame.
+    pub retained_records: usize,
+    /// Number of persistent element states in the last frame.
+    pub element_states: usize,
+    /// Number of entries in `RecentShapes`.
+    pub recent_shapes_entries: usize,
+    /// Approximate heap bytes in `RecentShapes`.
+    pub recent_shapes_bytes: usize,
+    /// Number of cached line layouts in the current/previous frame cache.
+    pub frame_line_layouts: usize,
+    /// Sprite atlas texture memory statistics.
+    pub atlas: AtlasMemStats,
+    /// Window GPU cache statistics.
+    pub gpu: WindowGpuMemStats,
+    /// Platform text system memory statistics.
+    pub text: PlatformTextMemStats,
+}
+
 /// What painting a glyph needs from the window.
 pub(crate) struct GlyphPaintState {
     content_mask: ContentMask<ScaledPixels>,
@@ -1526,14 +1554,24 @@ impl WindowGlyphCache {
             return Ok((entry.raster_bounds, entry.tile));
         }
 
-        let raster_bounds = text_system.raster_bounds(&params)?;
+        // marklore: a glyph never measured is measured and rasterized in one
+        // pass of the platform, or taken from the background rasterizer.
+        let (raster_bounds, mut pending_bytes) =
+            match text_system.cached_raster_bounds(&params) {
+                Some(bounds) => (bounds, None),
+                None => text_system.rasterize_glyph_and_bounds(&params)?,
+            };
         let tile = if raster_bounds.is_zero() {
             None
         } else {
             let tile = sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) =
-                        text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                    let (size, bytes) = match pending_bytes.take() {
+                        Some(bytes) => (raster_bounds.size, bytes),
+                        None => {
+                            text_system.rasterize_glyph_or_prerastered(&params, raster_bounds)?
+                        }
+                    };
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .context("missing atlas tile for glyph")?;
@@ -1627,6 +1665,8 @@ pub struct Window {
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) active: Rc<Cell<bool>>,
+    #[cfg(any(test, feature = "test-support"))]
+    script_active: bool,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
@@ -1645,6 +1685,7 @@ pub struct Window {
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
+    image_animation_timer: Option<Task<()>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -2554,6 +2595,21 @@ impl Window {
                     .detach();
             }
         }));
+        if platform_window.should_reduce_motion() {
+            cx.set_reduce_motion(true);
+        }
+        platform_window.on_reduce_motion_changed(Box::new({
+            let cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
+            move |reduced| {
+                let cx = cx.clone();
+                foreground_executor
+                    .spawn(async move {
+                        cx.update(|cx| cx.set_reduce_motion(reduced));
+                    })
+                    .detach();
+            }
+        }));
         platform_window.on_button_layout_changed(Box::new({
             let mut cx = cx.to_async();
             move || {
@@ -2838,6 +2894,8 @@ impl Window {
             appearance_observers: SingleSubscriberSet::new(),
             button_layout_observers: SingleSubscriberSet::new(),
             active,
+            #[cfg(any(test, feature = "test-support"))]
+            script_active: false,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
@@ -2855,6 +2913,7 @@ impl Window {
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
+            image_animation_timer: None,
             refreshing: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
@@ -2943,6 +3002,16 @@ impl Window {
             self.visibility_observers
                 .clone()
                 .retain(|callback| callback(visibility, self, cx));
+            if visibility.is_visible()
+                && !self.invalidator.is_dirty()
+                && self.rendered_frame.scene.has_active_image_animations()
+                && self.advance_image_animations(cx)
+            {
+                self.needs_present.set(true);
+                self.platform_window.schedule_frame();
+                self.invalidator.wake_platform();
+            }
+            self.schedule_image_animation_timer(cx);
         }
         #[cfg(feature = "profiler")]
         if self.invalidator.is_dirty() || self.needs_present.get() {
@@ -3112,8 +3181,7 @@ impl Window {
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
-        self.focus
-            .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+        crate::fast::focus::focused(self, cx)
     }
 
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
@@ -3139,7 +3207,7 @@ impl Window {
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        crate::fast::focus::invalidate(self);
     }
 
     /// Remove focus from all elements within this context's window.
@@ -3155,7 +3223,7 @@ impl Window {
         }
         self.focus = None;
         self.sync_native_view_focus();
-        self.refresh();
+        crate::fast::focus::invalidate(self);
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
@@ -3463,6 +3531,198 @@ impl Window {
         self.rendered_frame.scene.advance_animations(elapsed);
     }
 
+    fn upload_render_image_frame(
+        &self,
+        data: &RenderImage,
+        frame_index: usize,
+    ) -> Result<AtlasTile> {
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index,
+        };
+        Ok(self
+            .sprite_atlas
+            .get_or_insert_with(params.into(), &mut || {
+                Ok(Some((
+                    data.size(frame_index),
+                    Cow::Borrowed(
+                        data.as_bytes(frame_index)
+                            .expect("It's the caller's job to pass a valid frame index"),
+                    ),
+                )))
+            })?
+            .expect("Callback above only returns Some"))
+    }
+
+    pub(crate) fn advance_image_animations(&mut self, cx: &App) -> bool {
+        self.advance_image_animations_at(cx.background_executor().now(), cx.reduce_motion())
+    }
+
+    pub(crate) fn reset_image_animations_for_reduce_motion(&mut self, now: Instant) {
+        self.image_animation_timer = None;
+        if self.advance_image_animations_at(now, true) {
+            self.needs_present.set(true);
+            self.platform_window.schedule_frame();
+            self.invalidator.wake_platform();
+        }
+    }
+
+    fn advance_image_animations_at(&mut self, now: Instant, reduce_motion: bool) -> bool {
+        if !self.rendered_frame.scene.has_active_image_animations() {
+            return false;
+        }
+        let mut targets: SmallVec<
+            [(usize, usize, Arc<RenderImage>, usize, Option<[f32; 4]>); 4],
+        > = SmallVec::new();
+        let mut scene_idx = 0usize;
+        self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
+            let cur_scene = scene_idx;
+            scene_idx += 1;
+            for (anim_ix, anim) in scene.image_animations.iter().enumerate() {
+                if anim.sprite_index >= scene.polychrome_sprites.len() {
+                    continue;
+                }
+                let max_frame = anim.data.frame_count().saturating_sub(1);
+                let target_frame = if reduce_motion {
+                    0
+                } else {
+                    image_frame_at(&anim.delays, anim.repeat, anim.elapsed_at(now))
+                        .0
+                        .min(max_frame)
+                };
+                if target_frame != anim.current_frame {
+                    targets.push((
+                        cur_scene,
+                        anim_ix,
+                        Arc::clone(&anim.data),
+                        target_frame,
+                        anim.sub_tile_ratios,
+                    ));
+                }
+            }
+        });
+        if targets.is_empty() {
+            return false;
+        }
+        let mut updates: SmallVec<[(usize, usize, usize, AtlasTile); 4]> = SmallVec::new();
+        for (cur_scene, anim_ix, data, target_frame, sub_tile_ratios) in targets {
+            if let Ok(tile) = self.upload_render_image_frame(&data, target_frame) {
+                updates.push((
+                    cur_scene,
+                    anim_ix,
+                    target_frame,
+                    compute_image_sub_tile(tile, sub_tile_ratios),
+                ));
+            }
+        }
+        if updates.is_empty() {
+            return false;
+        }
+        let mut cur_scene = 0usize;
+        let mut up_pos = 0usize;
+        self.rendered_frame
+            .scene
+            .for_each_animation_scene_mut(&mut |scene| {
+                while up_pos < updates.len() && updates[up_pos].0 == cur_scene {
+                    let (_, anim_ix, target_frame, new_tile) = updates[up_pos];
+                    up_pos += 1;
+                    if let Some(anim) = scene.image_animations.get_mut(anim_ix) {
+                        anim.current_frame = target_frame;
+                        if let Some(sprite) = scene.polychrome_sprites.get_mut(anim.sprite_index) {
+                            sprite.tile = new_tile;
+                        }
+                    }
+                }
+                cur_scene += 1;
+            });
+        up_pos > 0
+    }
+
+    pub(crate) fn schedule_image_animation_timer(&mut self, cx: &App) {
+        self.image_animation_timer = None;
+        if (!self.visibility.is_visible() && !self.is_script_active()) || cx.reduce_motion() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let Some(delay) = self.rendered_frame.scene.next_image_animation_delay(now) else {
+            return;
+        };
+        let handle = self.handle;
+        let window_id = handle.window_id();
+        let wait = delay.max(Duration::from_millis(1));
+        self.image_animation_timer = Some(cx.spawn(async move |cx| {
+            cx.background_executor().timer(wait).await;
+            cx.update(|cx| {
+                if !cx.windows.contains_key(window_id) {
+                    return;
+                }
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.image_animation_timer = None;
+                        if (!window.visibility.is_visible() && !window.is_script_active())
+                            || window.invalidator.is_dirty()
+                        {
+                            return;
+                        }
+                        let reduce_motion = cx.reduce_motion();
+                        if window.advance_image_animations(cx) {
+                            window.needs_present.set(true);
+                            window.platform_window.schedule_frame();
+                            window.invalidator.wake_platform();
+                        }
+                        if !reduce_motion {
+                            window.schedule_image_animation_timer(cx);
+                        }
+                    })
+                    .log_err();
+            });
+        }));
+    }
+
+    /// Advances animated image sprites in the rendered scene immediately for scripted tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_image_animations_now(&mut self, cx: &App) -> bool {
+        self.advance_image_animations(cx)
+    }
+
+    /// Returns `(count, frame_indices, next_delay, timer_armed)` for active animated images.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn image_animation_debug_state(
+        &self,
+        cx: &App,
+    ) -> (usize, Vec<usize>, Option<Duration>, bool) {
+        let now = cx.background_executor().now();
+        let mut frames = Vec::new();
+        self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
+            for anim in &scene.image_animations {
+                if anim.sprite_index < scene.polychrome_sprites.len() {
+                    frames.push(anim.current_frame);
+                }
+            }
+        });
+        let next = self.rendered_frame.scene.next_image_animation_delay(now);
+        (
+            frames.len(),
+            frames,
+            next,
+            self.image_animation_timer.is_some(),
+        )
+    }
+
+    /// Returns the drawn bounds (scaled pixels) of active animated image sprites.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn image_animation_bounds(&self) -> Vec<Bounds<ScaledPixels>> {
+        let mut bounds = Vec::new();
+        self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
+            for anim in &scene.image_animations {
+                if let Some(sprite) = scene.polychrome_sprites.get(anim.sprite_index) {
+                    bounds.push(sprite.bounds.intersect(&sprite.content_mask.bounds));
+                }
+            }
+        });
+        bounds
+    }
+
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
     ///
     /// Tests have no platform frame loop, so this simulates the delivery of the
@@ -3539,6 +3799,11 @@ impl Window {
     }
 
     pub(crate) fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
+        // macOS reports a screen change after the window update that caused it, so a
+        // window closed in that update (at quit, for one) is already gone: nothing to do.
+        if !cx.windows.contains_key(handle.window_id()) {
+            return;
+        }
         let moved_to = handle
             .update(cx, |_, window, _| {
                 let display_id = window.platform_window.display().map(|display| display.id());
@@ -3623,6 +3888,30 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// Presents the current frame's scene through the real platform present path
+    /// (partial redraw / full render + swap-chain present) and reads back the
+    /// rendered backbuffer as an RGBA image without showing the window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn present_to_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+        let img = self
+            .platform_window
+            .present_to_image(&self.rendered_frame.scene)?;
+        self.needs_present.set(false);
+        Ok(img)
+    }
+
+    /// Whether the window has pending dirty invalidation requiring a draw.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_dirty(&self) -> bool {
+        self.invalidator.is_dirty()
+    }
+
+    /// Number of deferred draws in the most recently rendered frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn deferred_draw_count(&self) -> usize {
+        self.rendered_frame.deferred_draws.len()
+    }
+
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
     #[cfg(feature = "bench-support")]
@@ -3643,6 +3932,27 @@ impl Window {
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_underlines(&self) -> Vec<Underline> {
         self.rendered_frame.scene.underlines.clone()
+    }
+
+    /// Returns window and GPU memory statistics for diagnostics/tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mem_stats(&self) -> WindowMemStats {
+        let (recent_shapes_entries, recent_shapes_bytes) = self
+            .text_system
+            .line_layout_cache
+            .shaping
+            .recent_mem_stats();
+        let frame_line_layouts = self.text_system.line_layout_cache.frame_entry_count();
+        WindowMemStats {
+            retained_records: self.rendered_frame.retained.records.len(),
+            element_states: self.rendered_frame.element_states.len(),
+            recent_shapes_entries,
+            recent_shapes_bytes,
+            frame_line_layouts,
+            atlas: self.sprite_atlas.mem_stats(),
+            gpu: self.platform_window.gpu_mem_stats(),
+            text: self.text_system.platform_mem_stats(),
+        }
     }
 
     /// Set the content size of the window.
@@ -3729,6 +4039,29 @@ impl Window {
     /// Returns whether this window is focused by the operating system (receiving key events).
     pub fn is_window_active(&self) -> bool {
         self.active.get()
+    }
+
+    /// Marks a hidden scripted window as behaving like an active window for
+    /// focus/blur dispatch and animated-image playback without activating the
+    /// OS window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_script_active(&mut self, active: bool) {
+        self.script_active = active;
+    }
+
+    pub(crate) fn is_script_active(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.script_active
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn is_effectively_active(&self) -> bool {
+        self.active.get() || self.is_script_active()
     }
 
     /// Returns whether this window is considered to be the window
@@ -4289,6 +4622,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        crate::fast::layers::trace::begin_draw(self, cx);
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4363,7 +4697,7 @@ impl Window {
             }
         }
         self.dirty_views.clear();
-        self.next_frame.window_active = self.active.get();
+        self.next_frame.window_active = self.is_effectively_active();
 
         // Register requested input handler with the platform window.
         // Use .take() instead of .pop() to preserve Vec length, so that cached
@@ -4406,6 +4740,8 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.advance_image_animations(cx);
+        self.schedule_image_animation_timer(cx);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
@@ -4461,7 +4797,7 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
-            self.refresh();
+            crate::fast::focus::invalidate(self);
         }
         self.needs_present.set(true);
 
@@ -4475,6 +4811,7 @@ impl Window {
             self.debug_frame_overlay.record_frame(draw_duration);
         }
 
+        crate::fast::layers::trace::end_draw();
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
         arena_scope.exit(&cx.element_arena)
@@ -4507,7 +4844,8 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        crate::fast::composition::present(self);
+        let window = self.handle.window_id();
+        crate::fast::layers::trace::present(window, || crate::fast::composition::present(self));
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4925,6 +5263,7 @@ impl Window {
             hitboxes_index: self.next_frame.hitboxes.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
+            prepaint_listeners_index: self.next_frame.prepaint_listeners.len(),
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
@@ -4945,6 +5284,12 @@ impl Window {
                 [range.start.tooltips_index..range.end.tooltips_index]
                 .iter_mut()
                 .map(|request| request.take()),
+        );
+        self.next_frame.prepaint_listeners.extend(
+            self.rendered_frame.prepaint_listeners
+                [range.start.prepaint_listeners_index..range.end.prepaint_listeners_index]
+                .iter()
+                .cloned(),
         );
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
@@ -5199,6 +5544,9 @@ impl Window {
             self.next_frame
                 .deferred_draws
                 .truncate(index.deferred_draws_index);
+            self.next_frame
+                .prepaint_listeners
+                .truncate(index.prepaint_listeners_index);
             self.next_frame
                 .dispatch_tree
                 .truncate(index.dispatch_tree_index);
@@ -5867,7 +6215,11 @@ impl Window {
                 && match self.text_rendering_mode.get() {
                     TextRenderingMode::PlatformDefault => self
                         .text_system()
-                        .recommended_rendering_mode(font_id, font_size),
+                        .recommended_rendering_mode_for_scale(
+                            font_id,
+                            font_size,
+                            self.scale_factor,
+                        ),
                     mode @ (TextRenderingMode::Subpixel | TextRenderingMode::Grayscale) => mode,
                 } == TextRenderingMode::Subpixel;
         }
@@ -5934,9 +6286,26 @@ impl Window {
             && match self.text_rendering_mode.get() {
                 TextRenderingMode::PlatformDefault => self
                     .text_system()
-                    .recommended_rendering_mode(font_id, font_size),
+                    .recommended_rendering_mode_for_scale(font_id, font_size, self.scale_factor),
                 mode @ (TextRenderingMode::Subpixel | TextRenderingMode::Grayscale) => mode,
             } == TextRenderingMode::Subpixel
+    }
+
+    /// marklore: returns `(scale_factor, subpixel_override)` matching
+    /// [`Self::should_use_subpixel_rendering`] so background glyph
+    /// pre-rasterization builds identical `RenderGlyphParams` keys.
+    pub fn glyph_preraster_hint(&self) -> (f32, Option<bool>) {
+        let scale_factor = self.scale_factor();
+        let subpixel_override = if !self.can_use_subpixel_rendering {
+            Some(false)
+        } else {
+            match self.text_rendering_mode.get() {
+                TextRenderingMode::PlatformDefault => None,
+                TextRenderingMode::Subpixel => Some(true),
+                TextRenderingMode::Grayscale => Some(false),
+            }
+        };
+        (scale_factor, subpixel_override)
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -6155,45 +6524,15 @@ impl Window {
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
-        let sub_tile = if visible_bounds == image_bounds {
-            tile
-        } else {
-            let x_offset_ratio =
-                (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;
-            let y_offset_ratio =
-                (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height;
-            let width_ratio = visible_bounds.size.width / image_bounds.size.width;
-            let height_ratio = visible_bounds.size.height / image_bounds.size.height;
-
-            let tile_origin_x = tile.bounds.origin.x.0;
-            let tile_origin_y = tile.bounds.origin.y.0;
-            let tile_width = tile.bounds.size.width.0;
-            let tile_height = tile.bounds.size.height.0;
-
-            let sub_origin_x = tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;
-            let sub_origin_y = tile_origin_y + (y_offset_ratio * tile_height as f32).round() as i32;
-            let sub_width = (width_ratio * tile_width as f32).round() as i32;
-            let sub_height = (height_ratio * tile_height as f32).round() as i32;
-
-            let max_x = tile_origin_x + tile_width;
-            let max_y = tile_origin_y + tile_height;
-
-            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x);
-            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y);
-            let clamped_width = sub_width.min(max_x - clamped_origin_x).max(0);
-            let clamped_height = sub_height.min(max_y - clamped_origin_y).max(0);
-
-            AtlasTile {
-                bounds: Bounds {
-                    origin: point(
-                        DevicePixels(clamped_origin_x),
-                        DevicePixels(clamped_origin_y),
-                    ),
-                    size: size(DevicePixels(clamped_width), DevicePixels(clamped_height)),
-                },
-                ..tile
-            }
-        };
+        let sub_tile_ratios = (visible_bounds != image_bounds).then(|| {
+            [
+                (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width,
+                (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height,
+                visible_bounds.size.width / image_bounds.size.width,
+                visible_bounds.size.height / image_bounds.size.height,
+            ]
+        });
+        let sub_tile = compute_image_sub_tile(tile, sub_tile_ratios);
 
         let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii
@@ -6211,6 +6550,89 @@ impl Window {
             tile: sub_tile,
             opacity,
         });
+        Ok(())
+    }
+
+    /// Paint a multi-frame animated image into the scene so per-frame updates
+    /// swap only its sprite tile on a per-delay timer without redrawing views.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_animated_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        delays: Arc<[Duration]>,
+        repeat: ImageRepeat,
+        elapsed: Duration,
+        grayscale: bool,
+        cx: &App,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        if data.frame_count() <= 1 || delays.len() <= 1 {
+            return self.paint_image(bounds, image_bounds, corner_radii, data, 0, grayscale);
+        }
+
+        let visible_bounds = bounds.intersect(&image_bounds);
+        if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
+            return Ok(());
+        }
+        if image_bounds.size.width <= Pixels::ZERO || image_bounds.size.height <= Pixels::ZERO {
+            return Ok(());
+        }
+
+        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+        let content_mask = self.snapped_content_mask();
+        let clipped = visible_bounds_snapped.intersect(&content_mask.bounds);
+        if clipped.size.width <= ScaledPixels(0.0) || clipped.size.height <= ScaledPixels(0.0) {
+            return Ok(());
+        }
+
+        let frame_index = if cx.reduce_motion() {
+            0
+        } else {
+            image_frame_at(&delays, repeat, elapsed)
+                .0
+                .min(data.frame_count().saturating_sub(1))
+        };
+        let tile = self.upload_render_image_frame(&data, frame_index)?;
+        let sub_tile_ratios = (visible_bounds != image_bounds).then(|| {
+            [
+                (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width,
+                (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height,
+                visible_bounds.size.width / image_bounds.size.width,
+                visible_bounds.size.height / image_bounds.size.height,
+            ]
+        });
+        let sub_tile = compute_image_sub_tile(tile, sub_tile_ratios);
+        let corner_radii = corner_radii
+            .scale(self.scale_factor())
+            .clamp_radii_for_quad_size(visible_bounds_snapped.size);
+        let opacity = self.element_opacity();
+
+        self.next_frame.scene.insert_animated_image(
+            PolychromeSprite {
+                order: 0,
+                pad: 0,
+                grayscale: grayscale.into(),
+                bounds: visible_bounds_snapped,
+                content_mask,
+                corner_radii,
+                tile: sub_tile,
+                opacity,
+            },
+            ImageAnimation {
+                data,
+                delays,
+                repeat,
+                epoch: cx.background_executor().now(),
+                base_elapsed: elapsed,
+                sub_tile_ratios,
+                current_frame: frame_index,
+                sprite_index: usize::MAX,
+            },
+        );
         Ok(())
     }
 
@@ -6239,6 +6661,11 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        self.rendered_frame.scene.drop_image_animations(data.id);
+        self.next_frame.scene.drop_image_animations(data.id);
+        if !self.rendered_frame.scene.has_active_image_animations() {
+            self.image_animation_timer = None;
+        }
         self.image_atlas_cache.request_drop(
             &data,
             self.sprite_atlas.as_ref(),
@@ -6479,6 +6906,21 @@ impl Window {
         hitbox
     }
 
+    /// marklore: hitboxes of the frame currently being painted (including
+    /// scroll-layer carried hitboxes with current-frame bounds and masks).
+    pub fn current_frame_hitboxes(&self) -> &[Hitbox] {
+        &self.next_frame.hitboxes
+    }
+
+    /// marklore: topmost-first hitbox IDs currently under the pointer up to the
+    /// first blocking hitbox (`hover_hitbox_count`), ignoring hover freeze and
+    /// keyboard modality. During paint this reflects `next_frame`; during mouse
+    /// dispatch this reflects `rendered_frame`.
+    pub fn mouse_hit_test_hover_ids(&self) -> &[HitboxId] {
+        let count = self.mouse_hit_test.hover_hitbox_count.min(self.mouse_hit_test.ids.len());
+        &self.mouse_hit_test.ids[..count]
+    }
+
     /// Set a hitbox which will act as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
@@ -6502,7 +6944,7 @@ impl Window {
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _: &App) {
         self.invalidator.debug_assert_prepaint();
-        if focus_handle.is_focused(self) {
+        if crate::fast::focus::is_focused_untracked(focus_handle.id, self) {
             self.next_frame.focus = Some(focus_handle.id);
         }
         self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
@@ -7991,6 +8433,7 @@ impl Window {
 
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        crate::fast::focus::note_focused(self);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         dispatch_tree
@@ -8002,6 +8445,7 @@ impl Window {
 
     /// Returns all available actions for the focused element.
     pub fn available_actions(&self, cx: &App) -> Vec<Box<dyn Action>> {
+        crate::fast::focus::note_focused(self);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let mut actions = self.rendered_frame.dispatch_tree.available_actions(node_id);
         for action_type in cx.global_action_listeners.keys() {
@@ -11095,6 +11539,71 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_script_active_dispatches_focus_and_blur_without_activating(cx: &mut TestAppContext) {
+        struct TwoFields {
+            a: FocusHandle,
+            b: FocusHandle,
+        }
+        impl Render for TwoFields {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().track_focus(&self.a))
+                    .child(div().track_focus(&self.b))
+            }
+        }
+
+        let a_blurred = Rc::new(Cell::new(0));
+        let b_focused = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let a_blurred = a_blurred.clone();
+            let b_focused = b_focused.clone();
+            move |window, cx| {
+                let a = cx.focus_handle();
+                let b = cx.focus_handle();
+                cx.on_blur(&a, window, move |_, _, _| {
+                    a_blurred.set(a_blurred.get() + 1);
+                })
+                .detach();
+                cx.on_focus(&b, window, move |_, _, _| {
+                    b_focused.set(b_focused.get() + 1);
+                })
+                .detach();
+                TwoFields { a, b }
+            }
+        });
+
+        // Inactive window without script_active does not dispatch on_blur / on_focus.
+        window
+            .update(cx, |this, window, cx| {
+                assert!(!window.is_window_active());
+                let a = this.a.clone();
+                window.focus(&a, cx);
+                window.draw(cx).clear(cx);
+                let b = this.b.clone();
+                window.focus(&b, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        assert_eq!((a_blurred.get(), b_focused.get()), (0, 0));
+
+        // With set_script_active(true), focus moves fire on_blur and on_focus while OS active stays false.
+        window
+            .update(cx, |this, window, cx| {
+                window.set_script_active(true);
+                assert!(!window.is_window_active());
+                let a = this.a.clone();
+                window.focus(&a, cx);
+                window.draw(cx).clear(cx);
+                let b = this.b.clone();
+                window.focus(&b, cx);
+                window.draw(cx).clear(cx);
+                assert!(!window.is_window_active());
+            })
+            .unwrap();
+        assert_eq!((a_blurred.get(), b_focused.get()), (1, 1));
+    }
+
+    #[gpui::test]
     fn claimed_touch_drag_receives_movement_and_release(cx: &mut TestAppContext) {
         let events = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({
@@ -12913,5 +13422,275 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+
+    #[gpui::test]
+    fn animated_image_ticks_without_rerender_and_pauses_when_hidden_or_reduced_motion(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{WindowVisibility, canvas};
+        use image::{Delay, Frame, ImageBuffer, Rgba};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let frame0 = Frame::from_parts(
+            ImageBuffer::from_pixel(4, 4, Rgba([10, 20, 30, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        let frame1 = Frame::from_parts(
+            ImageBuffer::from_pixel(4, 4, Rgba([40, 50, 60, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(200, 1),
+        );
+        let data = Arc::new(RenderImage::new(SmallVec::from_iter([frame0, frame1])));
+        let delays: Arc<[Duration]> =
+            Arc::from([Duration::from_millis(100), Duration::from_millis(200)]);
+        let renders = Arc::new(AtomicUsize::new(0));
+        let renders_view = renders.clone();
+
+        struct AnimView {
+            data: Arc<RenderImage>,
+            delays: Arc<[Duration]>,
+            renders: Arc<AtomicUsize>,
+        }
+        impl Render for AnimView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.fetch_add(1, Ordering::Relaxed);
+                let data = self.data.clone();
+                let delays = self.delays.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let _ = window.paint_animated_image(
+                            bounds,
+                            bounds,
+                            Corners::default(),
+                            data.clone(),
+                            delays.clone(),
+                            ImageRepeat::Infinite,
+                            Duration::ZERO,
+                            false,
+                            cx,
+                        );
+                    },
+                )
+                .size(px(32.))
+            }
+        }
+
+        let drain_ready = |cx: &TestAppContext| {
+            for _ in 0..256 {
+                if !cx.background_executor().tick() {
+                    break;
+                }
+            }
+        };
+
+        let window = cx.add_window(|_, _| AnimView {
+            data,
+            delays,
+            renders: renders_view,
+        });
+        let test_window = cx.test_window(window.into());
+        window
+            .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        drain_ready(cx);
+        let initial_renders = renders.load(Ordering::Relaxed);
+        assert_eq!(initial_renders, 1);
+
+        let (count, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((count, frames.as_slice(), timer_armed), (1, &[0][..], true));
+
+        // Advancing the clock fires the per-delay timer and swaps the tile with 0 view renders.
+        cx.background_executor().advance_clock(Duration::from_millis(105));
+        drain_ready(cx);
+        assert_eq!(renders.load(Ordering::Relaxed), initial_renders);
+        let (_, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((frames.as_slice(), timer_armed), (&[1][..], true));
+
+        // Hiding the window cancels the timer and stops ticking.
+        test_window.simulate_visibility_change(WindowVisibility::Hidden);
+        let (_, _, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert!(!timer_armed);
+        cx.background_executor().advance_clock(Duration::from_millis(250));
+        drain_ready(cx);
+        let (_, frames, _, _) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!(frames.as_slice(), &[1]);
+
+        // Restoring visibility catches up and re-arms the timer without re-rendering the view.
+        test_window.simulate_visibility_change(WindowVisibility::Visible);
+        assert_eq!(renders.load(Ordering::Relaxed), initial_renders);
+        let (_, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((frames.as_slice(), timer_armed), (&[0][..], true));
+
+        // Reduced motion stops animation on frame 0 and cancels the timer immediately.
+        cx.background_executor().advance_clock(Duration::from_millis(105));
+        drain_ready(cx);
+        let (_, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((frames.as_slice(), timer_armed), (&[1][..], true));
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((frames.as_slice(), timer_armed), (&[0][..], false));
+        window
+            .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        drain_ready(cx);
+        let (_, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((frames.as_slice(), timer_armed), (&[0][..], false));
+
+        // Dropping the image clears animation entries so timers/advances never re-upload it.
+        window
+            .update(cx, |view, window, _| {
+                window.drop_image(view.data.clone()).unwrap();
+                assert!(!window.has_image_atlas_entry(&view.data));
+            })
+            .unwrap();
+        cx.background_executor().advance_clock(Duration::from_millis(250));
+        drain_ready(cx);
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!window.advance_image_animations_now(cx));
+                assert!(!window.has_image_atlas_entry(&view.data));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_script_active_advances_animated_image_while_hidden(cx: &mut TestAppContext) {
+        use crate::{WindowVisibility, canvas};
+        use image::{Delay, Frame, ImageBuffer, Rgba};
+
+        let frame0 = Frame::from_parts(
+            ImageBuffer::from_pixel(4, 4, Rgba([10, 20, 30, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        let frame1 = Frame::from_parts(
+            ImageBuffer::from_pixel(4, 4, Rgba([40, 50, 60, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(200, 1),
+        );
+        let data = Arc::new(RenderImage::new(SmallVec::from_iter([frame0, frame1])));
+        let delays: Arc<[Duration]> =
+            Arc::from([Duration::from_millis(100), Duration::from_millis(200)]);
+
+        struct AnimView {
+            data: Arc<RenderImage>,
+            delays: Arc<[Duration]>,
+        }
+        impl Render for AnimView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let data = self.data.clone();
+                let delays = self.delays.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let _ = window.paint_animated_image(
+                            bounds,
+                            bounds,
+                            Corners::default(),
+                            data.clone(),
+                            delays.clone(),
+                            ImageRepeat::Infinite,
+                            Duration::ZERO,
+                            false,
+                            cx,
+                        );
+                    },
+                )
+                .size(px(32.))
+            }
+        }
+
+        let drain_ready = |cx: &TestAppContext| {
+            for _ in 0..256 {
+                if !cx.background_executor().tick() {
+                    break;
+                }
+            }
+        };
+
+        let window = cx.add_window(|_, _| AnimView { data, delays });
+        let test_window = cx.test_window(window.into());
+        test_window.simulate_visibility_change(WindowVisibility::Hidden);
+        window
+            .update(cx, |_, window, cx| {
+                window.set_script_active(true);
+                assert!(!window.is_window_active());
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        drain_ready(cx);
+
+        let (count, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((count, frames.as_slice(), timer_armed), (1, &[0][..], true));
+
+        cx.background_executor().advance_clock(Duration::from_millis(105));
+        drain_ready(cx);
+        let (_, frames, _, timer_armed) = window
+            .update(cx, |_, window, cx| window.image_animation_debug_state(cx))
+            .unwrap();
+        assert_eq!((frames.as_slice(), timer_armed), (&[1][..], true));
+        window
+            .update(cx, |_, window, _| assert!(!window.is_window_active()))
+            .unwrap();
+    }
+}
+
+fn compute_image_sub_tile(tile: AtlasTile, ratios: Option<[f32; 4]>) -> AtlasTile {
+    let Some([x_offset_ratio, y_offset_ratio, width_ratio, height_ratio]) = ratios else {
+        return tile;
+    };
+    let tile_origin_x = tile.bounds.origin.x.0;
+    let tile_origin_y = tile.bounds.origin.y.0;
+    let tile_width = tile.bounds.size.width.0;
+    let tile_height = tile.bounds.size.height.0;
+
+    let sub_origin_x = tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;
+    let sub_origin_y = tile_origin_y + (y_offset_ratio * tile_height as f32).round() as i32;
+    let sub_width = (width_ratio * tile_width as f32).round() as i32;
+    let sub_height = (height_ratio * tile_height as f32).round() as i32;
+
+    let max_x = tile_origin_x + tile_width;
+    let max_y = tile_origin_y + tile_height;
+
+    let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x);
+    let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y);
+    let clamped_width = sub_width.min(max_x - clamped_origin_x).max(0);
+    let clamped_height = sub_height.min(max_y - clamped_origin_y).max(0);
+
+    AtlasTile {
+        bounds: Bounds {
+            origin: point(
+                DevicePixels(clamped_origin_x),
+                DevicePixels(clamped_origin_y),
+            ),
+            size: size(DevicePixels(clamped_width), DevicePixels(clamped_height)),
+        },
+        ..tile
     }
 }

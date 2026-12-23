@@ -4,7 +4,7 @@
 
 use crate::{
     AtlasTextureId, AtlasTextureKind, Bounds, Point, Rgba, ScaledPixels, Scene, TileId, point,
-    scene::{PaintOperation, Primitive, TransformationMatrix},
+    scene::{ImageAnimation, PaintOperation, Primitive, TransformationMatrix},
     size,
 };
 use std::rc::Rc;
@@ -155,6 +155,8 @@ pub(crate) enum LayerPart {
     Row {
         bounds: Option<Bounds<ScaledPixels>>,
         operations: Rc<Vec<PaintOperation>>,
+        /// The animated images the operations draw, as a scene keeps them.
+        animations: Vec<ImageAnimation>,
     },
 }
 
@@ -163,6 +165,13 @@ impl LayerPart {
         match self {
             Self::Scene { scene, .. } => &scene.paint_operations,
             Self::Row { operations, .. } => operations,
+        }
+    }
+
+    fn animations(&self) -> &[ImageAnimation] {
+        match self {
+            Self::Scene { scene, .. } => &scene.image_animations,
+            Self::Row { animations, .. } => animations,
         }
     }
 
@@ -196,9 +205,15 @@ impl LayerContent {
     ) -> Self {
         if parts.len() == 1 {
             let part = parts.next().unwrap();
-            if let LayerPart::Row { bounds, operations } = part {
+            if let LayerPart::Row {
+                bounds,
+                operations,
+                animations,
+            } = part
+            {
                 let mut scene = Scene::default();
                 scene.paint_operations = std::mem::take(Rc::make_mut(operations));
+                scene.image_animations = std::mem::take(animations);
                 *part = LayerPart::Scene {
                     bounds: *bounds,
                     scene: Rc::new(scene),
@@ -221,6 +236,14 @@ impl LayerContent {
         }
     }
 
+    /// Mutable access to the content's single-part scene when unshared.
+    pub(crate) fn scene_mut(&mut self) -> Option<&mut Scene> {
+        match Rc::get_mut(&mut self.parts)? {
+            [LayerPart::Scene { scene, .. }] => Rc::get_mut(scene),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn parts(&self) -> &[LayerPart] {
         &self.parts
@@ -231,9 +254,43 @@ impl LayerContent {
         Rc::ptr_eq(&self.parts, &other.parts)
     }
 
+    /// The paint operations of each part of the content, in drawing order,
+    /// with the image animations that part's animated images index.
+    pub(crate) fn drawn_parts(
+        &self,
+    ) -> impl Iterator<Item = (&[PaintOperation], &[ImageAnimation])> {
+        self.parts
+            .iter()
+            .map(|part| (part.operations(), part.animations()))
+    }
+
+    /// The parts of [`Self::drawn_parts`] that can draw over `bounds`.
+    pub(crate) fn drawn_parts_over(
+        &self,
+        bounds: Bounds<ScaledPixels>,
+    ) -> impl Iterator<Item = (&[PaintOperation], &[ImageAnimation])> {
+        self.parts
+            .iter()
+            .filter(move |part| part.intersects(&bounds))
+            .map(|part| (part.operations(), part.animations()))
+    }
+
     /// Every paint operation of the content, in drawing order.
     pub(crate) fn operations(&self) -> impl Iterator<Item = &PaintOperation> {
         self.parts.iter().flat_map(|part| part.operations().iter())
+    }
+
+    /// The content's primitives, the last drawn first.
+    #[doc(hidden)]
+    pub fn primitives_from_top(&self) -> impl Iterator<Item = &Primitive> {
+        self.parts
+            .iter()
+            .rev()
+            .flat_map(|part| part.operations().iter().rev())
+            .filter_map(|operation| match operation {
+                PaintOperation::Primitive(primitive) => Some(primitive),
+                _ => None,
+            })
     }
 
     /// The paint operations of the parts that can draw over `bounds`, in

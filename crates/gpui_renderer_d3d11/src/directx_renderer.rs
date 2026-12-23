@@ -5,6 +5,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+#[cfg(any(test, feature = "test-support"))]
+use gpui::WindowGpuMemStats;
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
@@ -51,9 +53,10 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
                 DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                IDXGIDevice, IDXGIDevice1, IDXGIFactory6, IDXGISwapChain1,
+                IDXGISwapChain2,
             },
         },
     },
@@ -136,6 +139,8 @@ pub(crate) struct DirectXResources {
     // Direct3D rendering objects
     /// `None` for offscreen renderers, which draw into a plain texture.
     pub(crate) swap_chain: Option<IDXGISwapChain1>,
+    pub(crate) swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    pub(crate) frame_latency_waitable: Option<windows::Win32::Foundation::HANDLE>,
     pub(crate) render_target: Option<ID3D11Texture2D>,
     pub(crate) render_target_view: Option<ID3D11RenderTargetView>,
     pub(crate) depth_stencil_texture: ID3D11Texture2D,
@@ -143,6 +148,18 @@ pub(crate) struct DirectXResources {
 
     // Cached viewport
     pub(crate) viewport: D3D11_VIEWPORT,
+}
+
+impl Drop for DirectXResources {
+    fn drop(&mut self) {
+        if let Some(handle) = self.frame_latency_waitable.take()
+            && !handle.is_invalid()
+        {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
 }
 
 pub(crate) struct DirectXRenderPipelines {
@@ -197,11 +214,16 @@ impl DirectXRendererDevices {
             device,
             device_context,
         } = directx_devices;
-        let dxgi_device = if disable_direct_composition {
+        let dxgi_device: Option<IDXGIDevice> = if disable_direct_composition {
             None
         } else {
             Some(device.cast().context("Creating DXGI device")?)
         };
+        if let Ok(dxgi_device1) = device.cast::<IDXGIDevice1>() {
+            unsafe {
+                let _ = dxgi_device1.SetMaximumFrameLatency(1);
+            }
+        }
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
 
@@ -300,6 +322,20 @@ impl D3D11Renderer {
     /// Returns the atlas used to store sprites for this renderer.
     pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gpu_mem_stats(&self) -> WindowGpuMemStats {
+        let (tile_cache_textures, tile_cache_bytes, tile_cache_pool) =
+            self.fast_frame.layers.mem_stats();
+        let (dynamic_textures, dynamic_bytes) = crate::fast::dynamic_textures::mem_stats();
+        WindowGpuMemStats {
+            tile_cache_textures,
+            tile_cache_bytes,
+            tile_cache_pool,
+            dynamic_textures,
+            dynamic_bytes,
+        }
     }
 
     #[cfg(feature = "bench-support")]
@@ -406,7 +442,14 @@ impl D3D11Renderer {
             .swap_chain
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
-        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        let present_begin = crate::present_stats::qpc_now();
+        let result =
+            unsafe { swap_chain.Present(crate::present_stats::sync_interval(), DXGI_PRESENT(0)) };
+        let present_end = crate::present_stats::qpc_now();
+        // marklore patch: record when each present reached the screen.
+        if result.is_ok() {
+            crate::present_stats::record(swap_chain, present_begin, present_end);
+        }
         #[allow(
             irrefutable_let_patterns,
             reason = "fast: one variant without headless-renderer"
@@ -438,6 +481,7 @@ impl D3D11Renderer {
             }
 
             self.resources.take();
+            crate::present_stats::clear_live_swap_chain();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
                 devices.device_context.ClearState();
@@ -500,10 +544,25 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        self.wait_for_frame_latency();
         if !crate::fast::partial::draw(self, scene, background_appearance)? {
             self.render(scene, clear_color(background_appearance))?;
         }
         self.present()
+    }
+
+    /// Waits until the window's swap chain can take another frame.
+    fn wait_for_frame_latency(&self) {
+        if let Some(waitable) = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.frame_latency_waitable)
+        {
+            unsafe {
+                let _ =
+                    windows::Win32::System::Threading::WaitForSingleObjectEx(waitable, 50, false);
+            }
+        }
     }
 
     /// Clear the render target to `clear_color` and encode every
@@ -621,6 +680,29 @@ impl D3D11Renderer {
         self.read_render_target()
     }
 
+    /// Runs the real [`draw`](Self::draw) path (latency waitable, partial redraw
+    /// or full render, then swap-chain present) and reads back the backbuffer
+    /// right before flip so scripted checks observe the real present output
+    /// without showing the window.
+    #[cfg(feature = "test-support")]
+    pub fn present_to_image(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<image::RgbaImage> {
+        anyhow::ensure!(
+            !self.skip_draws && crate::fast::device_recovery::can_draw(self),
+            "present_to_image unavailable while recovering from a lost device"
+        );
+        self.wait_for_frame_latency();
+        if !crate::fast::partial::draw(self, scene, background_appearance)? {
+            self.render(scene, clear_color(background_appearance))?;
+        }
+        let img = self.read_render_target()?;
+        self.present()?;
+        Ok(img)
+    }
+
     /// Copies the render target into a CPU-readable texture and returns it as RGBA.
     #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn read_render_target(&self) -> Result<image::RgbaImage> {
@@ -730,6 +812,7 @@ impl D3D11Renderer {
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+        crate::present_stats::clear_live_swap_chain();
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
@@ -738,6 +821,7 @@ impl D3D11Renderer {
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
+        let swap_chain_flags = resources.swap_chain_flags;
         if let Some(swap_chain) = &resources.swap_chain {
             unsafe {
                 swap_chain
@@ -746,7 +830,7 @@ impl D3D11Renderer {
                         width,
                         height,
                         RENDER_TARGET_FORMAT,
-                        DXGI_SWAP_CHAIN_FLAG(0),
+                        swap_chain_flags,
                     )
                     .context("Failed to resize swap chain")?;
             }
@@ -1049,29 +1133,40 @@ impl DirectXResources {
         height: u32,
         target: RenderTargetKind,
     ) -> Result<Self> {
-        let swap_chain = match target {
+        let (swap_chain, swap_chain_flags) = match target {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition: true,
-            } => Some(create_swap_chain(
+            } => create_swap_chain_with_flags(
                 &devices.dxgi_factory,
                 &devices.device,
                 hwnd,
                 width,
                 height,
-            )?),
+            )
+            .map(|(swap_chain, flags)| (Some(swap_chain), flags))?,
             RenderTargetKind::Window {
                 disable_direct_composition: false,
                 ..
-            } => Some(create_swap_chain_for_composition(
+            } => create_swap_chain_for_composition_with_flags(
                 &devices.dxgi_factory,
                 &devices.device,
                 width,
                 height,
-            )?),
+            )
+            .map(|(swap_chain, flags)| (Some(swap_chain), flags))?,
             #[cfg(any(test, feature = "headless-renderer"))]
-            RenderTargetKind::Offscreen => None,
+            RenderTargetKind::Offscreen => (None, DXGI_SWAP_CHAIN_FLAG(0)),
         };
+        let frame_latency_waitable = swap_chain
+            .as_ref()
+            .filter(|_| swap_chain_flags.contains(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+            .and_then(|swap_chain| swap_chain.cast::<IDXGISwapChain2>().ok())
+            .and_then(|swap_chain| unsafe {
+                let _ = swap_chain.SetMaximumFrameLatency(1);
+                let handle = swap_chain.GetFrameLatencyWaitableObject();
+                (!handle.is_invalid()).then_some(handle)
+            });
 
         let (
             render_target,
@@ -1084,6 +1179,8 @@ impl DirectXResources {
 
         Ok(Self {
             swap_chain,
+            swap_chain_flags,
+            frame_latency_waitable,
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -1335,9 +1432,9 @@ impl<T> PipelineState<T> {
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
         let vertex =
-            create_vertex_shader(device, shader_bytes(shader_module, ShaderStage::Vertex)?)?;
+            create_vertex_shader(device, &shader_bytes(shader_module, ShaderStage::Vertex)?)?;
         let fragment =
-            create_fragment_shader(device, shader_bytes(shader_module, ShaderStage::Fragment)?)?;
+            create_fragment_shader(device, &shader_bytes(shader_module, ShaderStage::Fragment)?)?;
 
         Ok(PipelineState {
             vertex,
@@ -1436,11 +1533,11 @@ impl OpaqueQuadPipeline {
     fn new(device: &ID3D11Device) -> Result<Self> {
         let vertex = create_vertex_shader(
             device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
+            &shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
         )?;
         let fragment = create_fragment_shader(
             device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
+            &shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
         )?;
         Ok(OpaqueQuadPipeline {
             vertex,
@@ -1482,6 +1579,7 @@ impl OpaqueQuadPipeline {
 
 impl Drop for D3D11Renderer {
     fn drop(&mut self) {
+        crate::present_stats::clear_live_swap_chain();
         #[cfg(debug_assertions)]
         if let Some(devices) = &self.devices {
             report_live_objects(&devices.device).ok();
@@ -1521,7 +1619,7 @@ fn create_direct_composition(
 /// The color a window's frame starts from before the scene is drawn.
 pub(crate) fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
     match background_appearance {
-        WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+        WindowBackgroundAppearance::Opaque => crate::window_theme::opaque_clear_color(),
         _ => [0.0f32; 4],
     }
 }
@@ -1557,35 +1655,76 @@ pub(crate) fn create_swap_chain_for_composition(
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
 }
 
-fn create_swap_chain(
+fn create_swap_chain_for_composition_with_flags(
+    dxgi_factory: &IDXGIFactory6,
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(IDXGISwapChain1, DXGI_SWAP_CHAIN_FLAG)> {
+    let make = |flags: DXGI_SWAP_CHAIN_FLAG| {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: RENDER_TARGET_FORMAT,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: BUFFER_COUNT as u32,
+            // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: flags.0 as u32,
+        };
+        unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None) }
+    };
+    let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    if let Ok(sc) = make(waitable) {
+        Ok((sc, waitable))
+    } else {
+        Ok((make(DXGI_SWAP_CHAIN_FLAG(0))?, DXGI_SWAP_CHAIN_FLAG(0)))
+    }
+}
+
+fn create_swap_chain_with_flags(
     dxgi_factory: &IDXGIFactory6,
     device: &ID3D11Device,
     hwnd: HWND,
     width: u32,
     height: u32,
-) -> Result<IDXGISwapChain1> {
+) -> Result<(IDXGISwapChain1, DXGI_SWAP_CHAIN_FLAG)> {
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
-    let desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: width,
-        Height: height,
-        Format: RENDER_TARGET_FORMAT,
-        Stereo: false.into(),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
-        Scaling: DXGI_SCALING_NONE,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
+    let make = |flags: DXGI_SWAP_CHAIN_FLAG| {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: RENDER_TARGET_FORMAT,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: BUFFER_COUNT as u32,
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: flags.0 as u32,
+        };
+        unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }
     };
-    let swap_chain =
-        unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
+    let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    let (swap_chain, flags) = if let Ok(sc) = make(waitable) {
+        (sc, waitable)
+    } else {
+        (make(DXGI_SWAP_CHAIN_FLAG(0))?, DXGI_SWAP_CHAIN_FLAG(0))
+    };
     unsafe { dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) }?;
-    Ok(swap_chain)
+    Ok((swap_chain, flags))
 }
 
 #[inline]
@@ -1936,6 +2075,8 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 pub(crate) const BUFFER_COUNT: usize = 3;
 
 pub(crate) mod shader_resources {
+    use std::borrow::Cow;
+
     use anyhow::Result;
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1956,13 +2097,18 @@ pub(crate) mod shader_resources {
         Fragment,
     }
 
+    #[cfg(not(gpui_runtime_shaders))]
     macro_rules! compiled_shader {
         ($name:literal) => {
             include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))
         };
     }
 
-    pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
+    #[cfg(not(gpui_runtime_shaders))]
+    pub(crate) fn shader_bytes(
+        module: ShaderModule,
+        stage: ShaderStage,
+    ) -> Result<Cow<'static, [u8]>> {
         let bytes: &'static [u8] = match (module, stage) {
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
@@ -1998,6 +2144,66 @@ pub(crate) mod shader_resources {
             !bytes.is_empty(),
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
-        Ok(bytes)
+        Ok(Cow::Borrowed(bytes))
+    }
+
+    #[cfg(gpui_runtime_shaders)]
+    pub(crate) fn shader_bytes(
+        module: ShaderModule,
+        stage: ShaderStage,
+    ) -> Result<Cow<'static, [u8]>> {
+        use windows::{
+            Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+            core::PCSTR,
+        };
+        const SOURCE: &str =
+            include_str!(concat!(env!("OUT_DIR"), "/rounded_clip_shaders.hlsl"));
+        let module_name = match module {
+            ShaderModule::Quad => "quad",
+            ShaderModule::OpaqueQuad => "opaque_quad",
+            ShaderModule::Shadow => "shadow",
+            ShaderModule::Underline => "underline",
+            ShaderModule::PathTile => "path_tile",
+            ShaderModule::MonochromeSprite => "monochrome_sprite",
+            ShaderModule::SubpixelSprite => "subpixel_sprite",
+            ShaderModule::PolychromeSprite => "polychrome_sprite",
+        };
+        let (stage_name, target) = match stage {
+            ShaderStage::Vertex => ("vertex", "vs_4_1\0"),
+            ShaderStage::Fragment => ("fragment", "ps_4_1\0"),
+        };
+        let entry = format!("{module_name}_{stage_name}\0");
+        let mut compile_blob = None;
+        let mut error_blob = None;
+        let ret = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                PCSTR::from_raw(b"shaders.hlsl\0".as_ptr()),
+                None,
+                None,
+                PCSTR::from_raw(entry.as_ptr()),
+                PCSTR::from_raw(target.as_ptr()),
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
+                &mut compile_blob,
+                Some(&mut error_blob),
+            )
+        };
+        if ret.is_err() {
+            let msg = error_blob
+                .map(|blob| unsafe {
+                    std::ffi::CStr::from_ptr(blob.GetBufferPointer().cast())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            anyhow::bail!("runtime shader compile failed for {module_name}_{stage_name}: {msg}");
+        }
+        let blob = compile_blob.ok_or_else(|| anyhow::anyhow!("D3DCompile returned null blob"))?;
+        let slice = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        Ok(Cow::Owned(slice.to_vec()))
     }
 }

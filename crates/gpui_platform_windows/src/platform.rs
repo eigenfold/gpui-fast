@@ -39,7 +39,7 @@ use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 
-struct TrackedWindow {
+pub(crate) struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
     fast_frame_request: Arc<crate::fast::frame_schedule::FrameRequest>,
@@ -49,7 +49,7 @@ struct TrackedWindow {
 }
 
 impl TrackedWindow {
-    fn as_raw(&self) -> HWND {
+    pub(crate) fn as_raw(&self) -> HWND {
         self.handle.as_raw()
     }
 }
@@ -80,7 +80,7 @@ pub struct WindowsPlatform {
 
 pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
-    raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    pub(crate) raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     pub(crate) validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -490,7 +490,9 @@ impl WindowsPlatform {
                     &crate::fast::frame_schedule::WatchedDevice::device(&fast_device),
                 );
                 while crate::fast::frame_schedule::Worker::wait(&fast_worker, &stop) {
-                    let signal_source = crate::fast::frame_schedule::next(&vsync_provider);
+                    #[cfg_attr(not(feature = "d3d11"), allow(unused_variables))]
+                    let (signal_source, paced) =
+                        crate::fast::frame_schedule::next(&fast_worker, &vsync_provider);
                     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -537,6 +539,12 @@ impl WindowsPlatform {
                         if let Some(signal_at) = signal_at {
                             hwnd.frame_signal.record(signal_at, signal_source);
                         }
+                        #[cfg(feature = "d3d11")]
+                        crate::present_stats::note_scheduled_draw(if paced {
+                            crate::present_stats::DrawReason::Paced
+                        } else {
+                            crate::present_stats::DrawReason::Immediate
+                        });
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                 .ok()
@@ -1484,6 +1492,7 @@ impl WindowsPlatformInner {
         }
         crate::fast::frame_schedule::watch_idle(graphics, &self.foreground_executor);
         self.state.graphics.replace(Some(graphics.clone()));
+        crate::fast::device_recovery::release_lost_device(self, graphics);
         self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
         Some(0)
     }
@@ -1708,6 +1717,191 @@ fn file_open_dialog(
     Ok(Some(paths))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveOverwriteInfo {
+    pub path: PathBuf,
+    pub volume: u64,
+    pub file_id: u64,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+static LAST_SAVE_OVERWRITE: parking_lot::Mutex<Option<SaveOverwriteInfo>> =
+    parking_lot::Mutex::new(None);
+
+pub fn take_save_dialog_overwrite(path: &Path) -> Option<SaveOverwriteInfo> {
+    let mut guard = LAST_SAVE_OVERWRITE.lock();
+    let info = guard.take()?;
+    info.path
+        .as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&path.to_string_lossy())
+        .then_some(info)
+}
+
+fn read_overwrite_info(path: &Path) -> Option<SaveOverwriteInfo> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    const WINDOWS_TO_UNIX_TICKS: u64 = 116_444_736_000_000_000;
+    let wide = HSTRING::from(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            &wide,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) }.is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    if !ok
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    {
+        return None;
+    }
+    let ticks = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
+        | (info.ftLastWriteTime.dwLowDateTime as u64);
+    let modified = ticks.checked_sub(WINDOWS_TO_UNIX_TICKS).and_then(|unix_ticks| {
+        let secs = unix_ticks / 10_000_000;
+        let nanos = ((unix_ticks % 10_000_000) * 100) as u32;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+    });
+    Some(SaveOverwriteInfo {
+        path: path.to_path_buf(),
+        volume: info.dwVolumeSerialNumber as u64,
+        file_id: ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
+        size: ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64),
+        modified,
+    })
+}
+
+#[implement(IFileDialogEvents)]
+struct SaveDialogOverwriteEvents {
+    overwrite: Arc<parking_lot::Mutex<Option<SaveOverwriteInfo>>>,
+    owner_window: Option<HWND>,
+}
+
+#[allow(non_snake_case)]
+impl IFileDialogEvents_Impl for SaveDialogOverwriteEvents_Impl {
+    fn OnFileOk(&self, pfd: windows::core::Ref<IFileDialog>) -> windows::core::Result<()> {
+        let mut guard = self.overwrite.lock();
+        if let Some(info) = guard.as_ref() {
+            let matches_final = pfd
+                .ok()
+                .ok()
+                .and_then(|d| unsafe { d.GetResult().ok() })
+                .and_then(|item| unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok() })
+                .and_then(|pwstr| {
+                    let res = unsafe { pwstr.to_string() };
+                    unsafe { CoTaskMemFree(Some(pwstr.0 as _)) };
+                    res.ok()
+                })
+                .is_some_and(|final_path| {
+                    info.path
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&final_path)
+                });
+            if !matches_final {
+                *guard = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn OnFolderChanging(
+        &self,
+        _pfd: windows::core::Ref<IFileDialog>,
+        _psifolder: windows::core::Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnFolderChange(&self, _pfd: windows::core::Ref<IFileDialog>) -> windows::core::Result<()> {
+        *self.overwrite.lock() = None;
+        Ok(())
+    }
+
+    fn OnSelectionChange(&self, _pfd: windows::core::Ref<IFileDialog>) -> windows::core::Result<()> {
+        *self.overwrite.lock() = None;
+        Ok(())
+    }
+
+    fn OnShareViolation(
+        &self,
+        _pfd: windows::core::Ref<IFileDialog>,
+        _psi: windows::core::Ref<IShellItem>,
+    ) -> windows::core::Result<FDE_SHAREVIOLATION_RESPONSE> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn OnTypeChange(&self, _pfd: windows::core::Ref<IFileDialog>) -> windows::core::Result<()> {
+        *self.overwrite.lock() = None;
+        Ok(())
+    }
+
+    fn OnOverwrite(
+        &self,
+        pfd: windows::core::Ref<IFileDialog>,
+        psi: windows::core::Ref<IShellItem>,
+    ) -> windows::core::Result<FDE_OVERWRITE_RESPONSE> {
+        *self.overwrite.lock() = None;
+        let Some(path_str) = psi
+            .ok()
+            .ok()
+            .and_then(|item| unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok() })
+            .and_then(|pwstr| {
+                let s = unsafe { pwstr.to_string() };
+                unsafe { CoTaskMemFree(Some(pwstr.0 as _)) };
+                s.ok()
+            })
+        else {
+            return Ok(FDEOR_REFUSE);
+        };
+        let path = Path::new(&path_str);
+        let candidate = read_overwrite_info(path);
+        let file_name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let prompt = format!("“{file_name}”已存在。\n要替换它吗？");
+        let parent = pfd
+            .ok()
+            .ok()
+            .and_then(|d| d.cast::<IOleWindow>().ok())
+            .and_then(|w| unsafe { w.GetWindow().ok() })
+            .or(self.owner_window);
+        let answer = unsafe {
+            MessageBoxW(
+                parent,
+                &HSTRING::from(prompt),
+                &HSTRING::from("确认另存为"),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        };
+        if answer == IDYES {
+            if let Some(info) = candidate
+                && read_overwrite_info(path).as_ref() == Some(&info)
+            {
+                *self.overwrite.lock() = Some(info);
+            }
+            Ok(FDEOR_ACCEPT)
+        } else {
+            Ok(FDEOR_REFUSE)
+        }
+    }
+}
+
 fn file_save_dialog(
     directory: PathBuf,
     suggested_name: Option<String>,
@@ -1732,6 +1926,46 @@ fn file_save_dialog(
         };
     }
 
+    let ext = suggested_name
+        .as_deref()
+        .and_then(|s| Path::new(s).extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let (filter_name, filter_spec, default_ext) = match ext.as_deref() {
+        Some("md" | "markdown" | "mdown" | "mkd" | "txt") => (
+            windows::core::w!("Markdown"),
+            windows::core::w!("*.md"),
+            Some(windows::core::w!("md")),
+        ),
+        Some("html" | "htm") => (
+            windows::core::w!("HTML"),
+            windows::core::w!("*.html"),
+            Some(windows::core::w!("html")),
+        ),
+        _ => (
+            windows::core::w!("All files"),
+            windows::core::w!("*.*"),
+            None,
+        ),
+    };
+
+    unsafe {
+        if let Ok(options) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(options | FOS_OVERWRITEPROMPT);
+        }
+        dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
+            pszName: filter_name,
+            pszSpec: filter_spec,
+        }])?;
+        let _ = dialog.SetFileTypeIndex(1);
+        if let Some(default_ext) = default_ext {
+            dialog
+                .SetDefaultExtension(default_ext)
+                .context("failed to set default extension")
+                .log_err();
+        }
+    }
+
     if let Some(suggested_name) = suggested_name {
         unsafe {
             dialog
@@ -1741,17 +1975,26 @@ fn file_save_dialog(
         };
     }
 
-    unsafe {
-        dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-            pszName: windows::core::w!("All files"),
-            pszSpec: windows::core::w!("*.*"),
-        }])?;
-        if let Err(error) = dialog.Show(window) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-                return Ok(None);
-            }
-            return Err(error.into());
+    let overwrite = Arc::new(parking_lot::Mutex::new(None));
+    let events: IFileDialogEvents = SaveDialogOverwriteEvents {
+        overwrite: overwrite.clone(),
+        owner_window: window,
+    }
+    .into();
+    let cookie = unsafe { dialog.Advise(&events).ok() };
+
+    let show_res = unsafe { dialog.Show(window) };
+    if let Some(cookie) = cookie {
+        unsafe {
+            let _ = dialog.Unadvise(cookie);
         }
+    }
+    if let Err(error) = show_res {
+        *LAST_SAVE_OVERWRITE.lock() = None;
+        if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            return Ok(None);
+        }
+        return Err(error.into());
     }
     let shell_item = unsafe { dialog.GetResult()? };
     let file_path_string = unsafe {
@@ -1760,6 +2003,13 @@ fn file_save_dialog(
         CoTaskMemFree(Some(pwstr.0 as _));
         string
     };
+    let approved = overwrite.lock().take().filter(|info| {
+        info.path
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&file_path_string)
+    });
+    *LAST_SAVE_OVERWRITE.lock() = approved;
     Ok(Some(PathBuf::from(file_path_string)))
 }
 

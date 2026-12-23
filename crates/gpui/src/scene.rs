@@ -6,12 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree, point,
+    NativeViewId, Path, PathTiles, Pixels, Point, Radians, RenderImage, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree, point,
 };
+use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::Arc,
+    time::Duration,
 };
 
 #[path = "fast/layer_primitives.rs"]
@@ -68,6 +70,7 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    pub(crate) image_animations: Vec<ImageAnimation>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_purpose: crate::fast::scene::ScenePurpose,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
@@ -96,6 +99,7 @@ impl Scene {
         crate::fast::beyond_window::bands::ScenePopups::clear(&mut self.fast_popups);
         self.native_views.clear();
         self.animations.clear();
+        self.image_animations.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -138,6 +142,95 @@ impl Scene {
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
+    }
+
+    /// Inserts a polychrome sprite backed by a multi-frame image animation.
+    pub(crate) fn insert_animated_image(
+        &mut self,
+        mut sprite: PolychromeSprite,
+        animation: ImageAnimation,
+    ) {
+        sprite.pad = IMAGE_ANIM_PAD_FLAG | (self.image_animations.len() as u32);
+        if self.try_insert_primitive(sprite.into()) {
+            self.image_animations.push(animation);
+        }
+    }
+
+    /// Visits this scene and any rounded-clip child scenes (`tile_size == 0`).
+    pub(crate) fn for_each_animation_scene<F: FnMut(&Scene) + ?Sized>(&self, f: &mut F) {
+        f(self);
+        for frame in &self.layers.frames {
+            if frame.tile_size == 0
+                && let Some(child) = frame.content.scene()
+            {
+                child.for_each_animation_scene(f);
+            }
+        }
+    }
+
+    /// Mutable traversal over this scene and any unshared rounded-clip child scenes.
+    pub(crate) fn for_each_animation_scene_mut<F: FnMut(&mut Scene) + ?Sized>(
+        &mut self,
+        f: &mut F,
+    ) {
+        f(self);
+        for frame in &mut self.layers.frames {
+            if frame.tile_size == 0
+                && let Some(child) = frame.content.scene_mut()
+            {
+                child.for_each_animation_scene_mut(f);
+            }
+        }
+    }
+
+    /// Removes any animated-image entries backed by `image_id` across this scene and child scenes.
+    pub(crate) fn drop_image_animations(&mut self, image_id: crate::ImageId) {
+        self.for_each_animation_scene_mut(&mut |scene| {
+            scene
+                .image_animations
+                .retain(|anim| anim.data.id != image_id);
+        });
+    }
+
+    /// True if this scene or any rounded-clip child scene holds a live animated sprite.
+    pub(crate) fn has_active_image_animations(&self) -> bool {
+        let mut active = false;
+        self.for_each_animation_scene(&mut |scene| {
+            if !active
+                && scene
+                    .image_animations
+                    .iter()
+                    .any(|anim| anim.sprite_index < scene.polychrome_sprites.len())
+            {
+                active = true;
+            }
+        });
+        active
+    }
+
+    /// Shortest remaining delay until any animated image in the scene advances,
+    /// or `None` when none are still animating.
+    pub(crate) fn next_image_animation_delay(&self, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        self.for_each_animation_scene(&mut |scene| {
+            for anim in &scene.image_animations {
+                if anim.sprite_index >= scene.polychrome_sprites.len() {
+                    continue;
+                }
+                let elapsed = anim.elapsed_at(now);
+                let (target, rem) = image_frame_at(&anim.delays, anim.repeat, elapsed);
+                let target = target.min(anim.data.frame_count().saturating_sub(1));
+                let wait = if target != anim.current_frame {
+                    Some(Duration::ZERO)
+                } else {
+                    rem
+                };
+                if let Some(wait) = wait {
+                    next = Some(next.map_or(wait, |cur| cur.min(wait)));
+                }
+            }
+        });
+        next
     }
 
     pub fn len(&self) -> usize {
@@ -323,6 +416,7 @@ impl Scene {
             if let PaintOperation::StartLayer(_) = operation
                 && self.layer_stack.is_empty()
                 && prev_scene.animations.is_empty()
+                && prev_scene.image_animations.is_empty()
             {
                 quads.flush(self); // fast: a layer replayed in one pass
                 if let Some(len) =
@@ -345,6 +439,11 @@ impl Scene {
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
+                    } else if let Primitive::PolychromeSprite(sprite) = primitive
+                        && let Some(anim) = image_animation_index(sprite.pad)
+                            .and_then(|ix| prev_scene.image_animations.get(ix))
+                    {
+                        self.insert_animated_image(*sprite, anim.clone());
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
@@ -370,6 +469,15 @@ impl Scene {
         if !self.animations.is_empty() {
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                    animation.sprite_index = index;
+                }
+            }
+        }
+        if !self.image_animations.is_empty() {
+            for (index, sprite) in self.polychrome_sprites.iter().enumerate() {
+                if let Some(anim_ix) = image_animation_index(sprite.pad)
+                    && let Some(animation) = self.image_animations.get_mut(anim_ix)
+                {
                     animation.sprite_index = index;
                 }
             }
@@ -1168,6 +1276,87 @@ pub struct SubpixelSprite {
 impl From<SubpixelSprite> for Primitive {
     fn from(sprite: SubpixelSprite) -> Self {
         Primitive::SubpixelSprite(sprite)
+    }
+}
+
+pub(crate) const IMAGE_ANIM_PAD_FLAG: u32 = 0x8000_0000;
+
+#[inline]
+pub(crate) fn image_animation_index(pad: u32) -> Option<usize> {
+    (pad & IMAGE_ANIM_PAD_FLAG != 0).then_some((pad & !IMAGE_ANIM_PAD_FLAG) as usize)
+}
+
+/// How an animated raster image repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRepeat {
+    /// Loop forever (`NETSCAPE2.0` loop count 0).
+    Infinite,
+    /// Play a finite number of times (1 = play once with no loop extension).
+    Finite(u32),
+}
+
+/// Browser minimum frame delay rule for GIFs: delays `<= 10 ms` become `100 ms`.
+pub fn normalize_gif_delay(delay: Duration) -> Duration {
+    if delay <= Duration::from_millis(10) {
+        Duration::from_millis(100)
+    } else {
+        delay
+    }
+}
+
+/// Returns `(frame_index, remaining_until_next_change)` for `elapsed` time.
+pub fn image_frame_at(
+    delays: &[Duration],
+    repeat: ImageRepeat,
+    elapsed: Duration,
+) -> (usize, Option<Duration>) {
+    if delays.len() <= 1 {
+        return (0, None);
+    }
+    let cycle: Duration = delays.iter().copied().sum();
+    if cycle.is_zero() {
+        return (0, None);
+    }
+    if let ImageRepeat::Finite(plays) = repeat {
+        if plays == 0 {
+            return (0, None);
+        }
+        let last = delays.len() - 1;
+        let stop_at = cycle
+            .saturating_mul(plays - 1)
+            .saturating_add(cycle.saturating_sub(delays[last]));
+        if elapsed >= stop_at {
+            return (last, None);
+        }
+    }
+    let pos = Duration::from_nanos((elapsed.as_nanos() % cycle.as_nanos()) as u64);
+    let mut acc = Duration::ZERO;
+    for (i, &d) in delays.iter().enumerate() {
+        let end = acc.saturating_add(d);
+        if pos < end {
+            return (i, Some(end.saturating_sub(pos)));
+        }
+        acc = end;
+    }
+    (0, Some(delays[0]))
+}
+
+#[derive(Clone)]
+pub(crate) struct ImageAnimation {
+    pub(crate) data: Arc<RenderImage>,
+    pub(crate) delays: Arc<[Duration]>,
+    pub(crate) repeat: ImageRepeat,
+    pub(crate) epoch: Instant,
+    pub(crate) base_elapsed: Duration,
+    pub(crate) sub_tile_ratios: Option<[f32; 4]>,
+    pub(crate) current_frame: usize,
+    pub(crate) sprite_index: usize,
+}
+
+impl ImageAnimation {
+    pub(crate) fn elapsed_at(&self, now: Instant) -> Duration {
+        self.base_elapsed
+            .saturating_add(now.saturating_duration_since(self.epoch))
     }
 }
 

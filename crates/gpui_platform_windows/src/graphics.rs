@@ -70,7 +70,21 @@ mod unavailable {
             match *self {}
         }
 
+        #[cfg(feature = "test-support")]
+        pub(crate) fn present_to_image(
+            &mut self,
+            _scene: &Scene,
+            _background_appearance: WindowBackgroundAppearance,
+        ) -> Result<image::RgbaImage> {
+            match *self {}
+        }
+
         pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+            match *self {}
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn gpu_mem_stats(&self) -> gpui::WindowGpuMemStats {
             match *self {}
         }
 

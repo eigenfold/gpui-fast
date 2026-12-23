@@ -1547,6 +1547,14 @@ impl App {
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
+            if reduce_motion {
+                let now = self.background_executor().now();
+                for window in self.windows.values_mut() {
+                    if let Some(window) = window.as_deref_mut() {
+                        window.reset_image_animations_for_reduce_motion(now);
+                    }
+                }
+            }
             self.refresh_windows();
         }
     }
@@ -2452,6 +2460,10 @@ impl App {
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
                             .unwrap();
                     }
+                    crate::fast::misc::test_draw::release_dropped(self, |cx| {
+                        cx.release_dropped_entities();
+                        cx.release_dropped_focus_handles();
+                    });
                 }
 
                 if self.pending_effects.is_empty() {

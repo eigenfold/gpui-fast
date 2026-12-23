@@ -124,6 +124,26 @@ pub(crate) fn view(id: AtlasTextureId) -> Option<[Option<ID3D11ShaderResourceVie
     Some([Some(view.clone())])
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn mem_stats() -> (usize, usize) {
+    let platform = PLATFORM.read();
+    let Some(platform) = platform.as_ref() else {
+        return (0, 0);
+    };
+    let textures = platform.textures.lock();
+    let mut cnt = 0usize;
+    let mut bytes = 0usize;
+    for entry in textures.values() {
+        if entry.gpu.is_some() {
+            cnt += 1;
+            bytes += (entry.size.width.0.max(0) as usize)
+                * (entry.size.height.0.max(0) as usize)
+                * BYTES_PER_PIXEL as usize;
+        }
+    }
+    (cnt, bytes)
+}
+
 impl DirectXDynamicTextures {
     fn device(&self) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
         self.gpu

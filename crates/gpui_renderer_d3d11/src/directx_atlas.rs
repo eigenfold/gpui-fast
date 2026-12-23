@@ -11,6 +11,8 @@ use windows::Win32::Graphics::{
     },
 };
 
+#[cfg(any(test, feature = "test-support"))]
+use gpui::AtlasMemStats;
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
@@ -142,6 +144,33 @@ impl PlatformAtlas for DirectXAtlas {
 
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn mem_stats(&self) -> AtlasMemStats {
+        let state = self.state.lock();
+        let mut tiles = 0;
+        let mut sum = |list: &AtlasTextureList<DirectXAtlasTexture>| {
+            let (mut count, mut bytes) = (0, 0);
+            for texture in list.textures.iter().flatten() {
+                count += 1;
+                bytes += texture.byte_size;
+                tiles += texture.live_atlas_keys as usize;
+            }
+            (count, bytes)
+        };
+        let (mono_textures, mono_bytes) = sum(&state.backend.monochrome_textures);
+        let (poly_textures, poly_bytes) = sum(&state.backend.polychrome_textures);
+        let (subpixel_textures, subpixel_bytes) = sum(&state.backend.subpixel_textures);
+        AtlasMemStats {
+            mono_textures,
+            mono_bytes,
+            poly_textures,
+            poly_bytes,
+            subpixel_textures,
+            subpixel_bytes,
+            tiles,
+        }
     }
 }
 

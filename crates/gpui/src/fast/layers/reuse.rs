@@ -32,6 +32,7 @@ pub(crate) type UndoPrepaint = (GlobalElementId, Box<dyn FnOnce(&mut Layer)>);
 /// frame being drawn, where prepainting the content would add them.
 pub(crate) fn carry_prepaint(
     window: &mut Window,
+    cx: &mut App,
     id: &GlobalElementId,
     viewport: Bounds<Pixels>,
     scroll_offset: Point<Pixels>,
@@ -75,6 +76,7 @@ pub(crate) fn carry_prepaint(
     let hitboxes = std::mem::take(&mut input.hitboxes);
     let carried = carry_prepaint_records(
         window,
+        cx,
         &range,
         &hitboxes,
         a11y.as_deref(),
@@ -103,6 +105,7 @@ pub(crate) fn carry_prepaint(
 #[inline]
 pub(crate) fn carry_prepaint_records(
     window: &mut Window,
+    cx: &mut App,
     range: &Range<PrepaintStateIndex>,
     hitboxes: &[Hitbox],
     a11y: Option<&crate::fast::a11y::A11yStretch>,
@@ -112,35 +115,53 @@ pub(crate) fn carry_prepaint_records(
     element_states: bool,
 ) -> Range<PrepaintStateIndex> {
     let start = window.prepaint_index();
-    let next = &mut window.next_frame;
-    let rendered = &mut window.rendered_frame;
-    next.hitboxes
-        .extend(LayerInput::hitboxes_at(hitboxes, delta, viewport));
-    // A scroll hides tooltips (spec §7, rule 5).
-    let requests =
-        &mut rendered.tooltip_requests[range.start.tooltips_index..range.end.tooltips_index];
-    if tooltips {
-        next.tooltip_requests
-            .extend(requests.iter_mut().map(|request| request.take()));
-    }
-    if element_states {
-        next.accessed_element_states.extend(
-            rendered.accessed_element_states[range.start.accessed_element_states_index
-                ..range.end.accessed_element_states_index]
-                .iter()
-                .cloned(),
+    let listeners = {
+        let next = &mut window.next_frame;
+        let rendered = &mut window.rendered_frame;
+        next.hitboxes
+            .extend(LayerInput::hitboxes_at(hitboxes, delta, viewport));
+        // A scroll hides tooltips (spec §7, rule 5).
+        let requests =
+            &mut rendered.tooltip_requests[range.start.tooltips_index..range.end.tooltips_index];
+        if tooltips {
+            next.tooltip_requests
+                .extend(requests.iter_mut().map(|request| request.take()));
+        }
+        let listener_slice = &rendered.prepaint_listeners
+            [range.start.prepaint_listeners_index..range.end.prepaint_listeners_index];
+        let carried_listeners = if listener_slice.is_empty() {
+            Vec::new()
+        } else {
+            next.prepaint_listeners.extend(listener_slice.iter().cloned());
+            listener_slice.to_vec()
+        };
+        if element_states {
+            next.accessed_element_states.extend(
+                rendered.accessed_element_states[range.start.accessed_element_states_index
+                    ..range.end.accessed_element_states_index]
+                    .iter()
+                    .cloned(),
+            );
+        }
+        window
+            .text_system
+            .reuse_layouts(range.start.line_layout_index.clone()..range.end.line_layout_index.clone());
+        let subtree = window.next_frame.dispatch_tree.reuse_subtree(
+            range.start.dispatch_tree_index..range.end.dispatch_tree_index,
+            &mut window.rendered_frame.dispatch_tree,
+            window.focus,
         );
-    }
-    window
-        .text_system
-        .reuse_layouts(range.start.line_layout_index.clone()..range.end.line_layout_index.clone());
-    let subtree = next.dispatch_tree.reuse_subtree(
-        range.start.dispatch_tree_index..range.end.dispatch_tree_index,
-        &mut rendered.dispatch_tree,
-        window.focus,
-    );
-    if subtree.contains_focus() {
-        next.focus = window.focus;
+        if subtree.contains_focus() {
+            window.next_frame.focus = window.focus;
+        }
+        carried_listeners
+    };
+    for (listener, bounds) in listeners {
+        let shifted = bounds
+            .into_iter()
+            .map(|b| Bounds::new(b.origin + delta, b.size))
+            .collect();
+        listener(shifted, window, cx);
     }
     window.keep_splice_replay_source(range, &start);
     crate::fast::a11y::carry(window, a11y, delta);
@@ -292,6 +313,8 @@ pub(crate) fn follow_prepaint(
             && b.tooltips_index <= d.tooltips_index
             && a.deferred_draws_index >= c.deferred_draws_index
             && b.deferred_draws_index <= d.deferred_draws_index
+            && a.prepaint_listeners_index >= c.prepaint_listeners_index
+            && b.prepaint_listeners_index <= d.prepaint_listeners_index
             && a.dispatch_tree_index >= c.dispatch_tree_index
             && b.dispatch_tree_index <= d.dispatch_tree_index
             && a.accessed_element_states_index >= c.accessed_element_states_index
@@ -470,6 +493,7 @@ pub(crate) fn reuse_kept_layout(
         || layout.text_style != window.text_style()
         || cx.dependencies_changed(&kept.dependencies, window.inside_notified_view())
         || crate::fast::layers::invalidate::offset_read_changed(window, &kept.dependencies)
+        || crate::fast::focus::focus_read_changed(window, cx, &kept.dependencies)
     {
         return None;
     }

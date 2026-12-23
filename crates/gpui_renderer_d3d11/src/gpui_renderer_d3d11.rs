@@ -6,6 +6,8 @@ mod directx_renderer;
 pub mod fast;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
+pub mod present_stats;
+pub mod window_theme;
 
 use std::sync::{
     Arc,

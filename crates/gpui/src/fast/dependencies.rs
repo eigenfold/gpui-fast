@@ -143,6 +143,7 @@ struct LogRanges {
     globals: Range<usize>,
     states: Range<usize>,
     offset_reads: Range<usize>,
+    focus_reads: Range<usize>,
 }
 
 impl AppDependencies {
@@ -260,6 +261,7 @@ impl App {
             globals: self.dependencies.global_read_log.borrow_mut().len(),
             states: self.dependencies.state_read_log.borrow_mut().len(),
             offset_reads: crate::fast::layers::invalidate::begin_offset_reads(),
+            focus_reads: crate::fast::focus::begin_focus_reads(),
             generation: self.dependencies.global_generation,
             updates: self.entities.access_log.update_generation,
             writes: self.entities.access_log.write_generation.get(),
@@ -280,12 +282,18 @@ impl App {
             states: recording.states..log.state_read_log.borrow_mut().len(),
             offset_reads: recording.offset_reads
                 ..crate::fast::layers::invalidate::offset_reads_len(),
+            focus_reads: recording.focus_reads..crate::fast::focus::focus_reads_len(),
         };
         let (offset_reads, own_offset_reads) = crate::fast::layers::invalidate::offset_reads_in(
             &ranges.offset_reads,
             nested.iter().map(|n| &n.offset_reads),
         );
         crate::fast::layers::invalidate::end_offset_reads();
+        let (focus_reads, own_focus_reads) = crate::fast::focus::focus_reads_in(
+            &ranges.focus_reads,
+            nested.iter().map(|n| &n.focus_reads),
+        );
+        crate::fast::focus::end_focus_reads();
         let (entities, own_entities) = {
             let access_log = self.entities.access_log.access_log.borrow();
             let scratch = &mut log.scratch_entities;
@@ -365,6 +373,7 @@ impl App {
                 globals,
                 states,
                 offset_reads,
+                focus_reads,
                 // As of when the recording began, so that a global written
                 // while it was open, after being read, counts as changed.
                 generation: recording.generation,
@@ -376,6 +385,7 @@ impl App {
                 globals: own_globals,
                 states: own_states,
                 offset_reads: own_offset_reads,
+                focus_reads: own_focus_reads,
                 generation: recording.generation,
                 updates: recording.updates,
                 writes,
@@ -401,10 +411,12 @@ impl App {
         let mut states_range = recording.states..log.state_read_log.borrow().len();
         let mut offset_range =
             recording.offset_reads..crate::fast::layers::invalidate::offset_reads_len();
+        let mut focus_range = recording.focus_reads..crate::fast::focus::focus_reads_len();
         if let Some(built) =
             crate::fast::layers::invalidate::list_built(offset_range.start, offset_range.end)
         {
             offset_range.end = built.offsets;
+            focus_range.end = built.focus_reads.clamp(focus_range.start, focus_range.end);
             entities_range.end = built
                 .entities
                 .clamp(entities_range.start, entities_range.end);
@@ -414,6 +426,10 @@ impl App {
         let (_, offset_reads) = crate::fast::layers::invalidate::offset_reads_in(
             &offset_range,
             nested.iter().map(|n| &n.offset_reads),
+        );
+        let (_, focus_reads) = crate::fast::focus::focus_reads_in(
+            &focus_range,
+            nested.iter().map(|n| &n.focus_reads),
         );
         let entities = {
             let access_log = self.entities.access_log.access_log.borrow();
@@ -454,6 +470,7 @@ impl App {
             globals,
             states,
             offset_reads,
+            focus_reads,
             generation: recording.generation,
             updates: recording.updates,
             writes: writes_while_open(recording, &self.entities.access_log),
@@ -567,6 +584,7 @@ impl App {
             globals: self.dependencies.global_read_log.borrow_mut().len()..0,
             states: self.dependencies.state_read_log.borrow_mut().len()..0,
             offset_reads: 0..0,
+            focus_reads: 0..0,
         };
         self.entities.mark_access_boundary();
         self.entities
@@ -583,6 +601,7 @@ impl App {
                 .extend_from_slice(states);
             let offset_reads =
                 crate::fast::layers::invalidate::replay_offset_reads(&dependencies.offset_reads);
+            let focus_reads = crate::fast::focus::replay_focus_reads(&dependencies.focus_reads);
             // Read through the subtree being reused, not by the recording
             // it is reused in.
             let ranges = LogRanges {
@@ -590,6 +609,7 @@ impl App {
                 globals: start.globals.start..self.dependencies.global_read_log.borrow_mut().len(),
                 states: start.states.start..self.dependencies.state_read_log.borrow_mut().len(),
                 offset_reads,
+                focus_reads,
             };
             if let Some(open) = self.dependencies.nested.last_mut() {
                 open.push(ranges);
@@ -954,6 +974,7 @@ pub(crate) struct DependencyRecording {
     globals: usize,
     states: usize,
     offset_reads: usize,
+    focus_reads: usize,
     generation: u64,
     updates: u64,
     writes: u64,
@@ -1186,6 +1207,9 @@ pub(crate) struct RenderDependencies {
     /// The scroll offsets read through the scroll getters. See
     /// [`crate::fast::layers::invalidate::note_offset_read`].
     pub(crate) offset_reads: crate::fast::layers::invalidate::OffsetReads,
+    /// The focus queries made while building the subtree. See
+    /// [`crate::fast::focus::FocusReads`].
+    pub(crate) focus_reads: crate::fast::focus::FocusReads,
     pub(crate) generation: u64,
     /// The entity update generation the recording began at. See
     /// [`note_update`].
@@ -1436,6 +1460,7 @@ impl RenderDependencies {
             globals: Rc::from([]),
             states: Rc::from([]),
             offset_reads: Default::default(),
+            focus_reads: Default::default(),
             generation: self.generation,
             updates: self.updates,
             writes: self.writes.clone(),
@@ -1498,6 +1523,7 @@ impl RenderDependencies {
             // recorded is still part of it.
             return Self {
                 offset_reads: self.offset_reads.union(&other.offset_reads),
+                focus_reads: self.focus_reads.union(&other.focus_reads),
                 writes: self.writes.union(&other.writes),
                 ..self.clone()
             };
@@ -1521,6 +1547,7 @@ impl RenderDependencies {
             globals: merge_sorted(&self.globals, &other.globals),
             states,
             offset_reads: self.offset_reads.union(&other.offset_reads),
+            focus_reads: self.focus_reads.union(&other.focus_reads),
             generation: self.generation.min(other.generation),
             updates: self.updates.min(other.updates),
             writes: self.writes.union(&other.writes),

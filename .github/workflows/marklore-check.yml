@@ -1,0 +1,104 @@
+name: Marklore check
+
+# Builds this branch on Windows, at a push or started by hand. Every step after the setup
+# runs even when an earlier one failed, so that one run shows as many errors
+# as possible; the run still ends red when any step failed.
+on:
+  push:
+    branches: [marklore-patches-0.1.24]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Check and test (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the toolchain; this installs it.
+      - name: Install Rust
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # A run that ends red still leaves the dependencies for the next one.
+          cache-on-failure: true
+
+      # The renderer's build script also writes the shader source the next step
+      # needs, and does so whether or not the crates themselves compile.
+      - name: Check the crates with default features
+        run: cargo check --keep-going -p gpui -p gpui_renderer_d3d11 -p gpui_platform_windows
+
+      - name: Compile the shaders a cross build embeds
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $source = Get-ChildItem -Path target\debug\build -Recurse -File -Filter rounded_clip_shaders.hlsl |
+            Sort-Object LastWriteTime | Select-Object -Last 1
+          if (-not $source) { throw 'The build script left no rounded_clip_shaders.hlsl' }
+          & .\crates\gpui_renderer_d3d11\prebuild-shaders.ps1 $source.FullName
+          $dir = 'crates\gpui_renderer_d3d11\src\fast\dxbc'
+          $count = @(Get-ChildItem -Path $dir -Filter *.cso).Count
+          if ($count -ne 16) { throw "$count shaders in $dir instead of 16" }
+          git status --short -- $dir
+
+      - name: Upload the shaders
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dxbc
+          path: crates/gpui_renderer_d3d11/src/fast/dxbc/
+          if-no-files-found: error
+          retention-days: 7
+
+      # The app: default features and `font-kit` on the platform crate.
+      - name: Check the app's features
+        if: ${{ !cancelled() }}
+        run: cargo check --keep-going -p gpui -p gpui_renderer_d3d11 -p gpui_platform_windows -p gpui_platform --features gpui_platform/font-kit
+
+      # The app's screenshot tests add `test-support`; this also checks every
+      # test of the crates.
+      - name: Check the screenshot tests' features
+        if: ${{ !cancelled() }}
+        run: cargo check --keep-going --lib --tests -p gpui -p gpui_renderer_d3d11 -p gpui_platform_windows -p gpui_platform --features gpui/test-support,gpui_renderer_d3d11/test-support,gpui_platform_windows/test-support,gpui_platform/test-support,gpui_platform/font-kit
+
+      - name: Test gpui
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: cargo test --no-fail-fast -p gpui --features test-support --tests
+
+      - name: Test the Direct3D renderer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
+        run: cargo test --no-fail-fast -p gpui_renderer_d3d11 --features test-support
+
+      # The tests ci.yml runs, and frame pacing, before those that open windows.
+      - name: Test text shaping and frame pacing
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
+        run: cargo test --no-fail-fast -p gpui_platform_windows -- direct_write::tests fast::text_format_cache::tests fast::frame_schedule::tests --skip windows_e2e
+
+      - name: Test the Windows text system
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: cargo test -p gpui_platform --test text_system -- --nocapture
+
+      # ci.yml does not run these: some open windows and may need more than a
+      # hosted runner offers. Compare a failure with an unpatched build.
+      - name: Test the whole Windows platform crate
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: cargo test --no-fail-fast -p gpui_platform_windows

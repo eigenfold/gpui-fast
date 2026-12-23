@@ -1331,6 +1331,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn should_reduce_motion(&self) -> bool {
+        false
+    }
+    fn on_reduce_motion_changed(&self, _callback: Box<dyn FnMut(bool)>) {}
     fn draw(&self, scene: &Scene);
     fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
         crate::fast::composition::draw_uncomposed(self, scene)
@@ -1353,7 +1357,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
     fn schedule_frame(&self) {}
+    /// Returns the sprite atlas used by the window.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    /// Returns GPU memory statistics for diagnostics/tests.
+    #[cfg(any(test, feature = "test-support"))]
+    fn gpu_mem_stats(&self) -> WindowGpuMemStats {
+        WindowGpuMemStats::default()
+    }
     fn is_subpixel_rendering_supported(&self) -> bool;
 
     // macOS specific methods
@@ -1489,6 +1499,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
+
+    /// Runs the platform's real present path (partial redraw / full render + swap-chain present)
+    /// and returns the rendered backbuffer pixels as an RGBA image before flip.
+    #[cfg(any(test, feature = "test-support"))]
+    fn present_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
+        anyhow::bail!("present_to_image not implemented for this platform")
+    }
 }
 
 /// A renderer for headless windows that can produce real rendered output.
@@ -1510,6 +1527,11 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    /// Returns GPU memory statistics for diagnostics/tests.
+    #[cfg(any(test, feature = "test-support"))]
+    fn gpu_mem_stats(&self) -> WindowGpuMemStats {
+        WindowGpuMemStats::default()
+    }
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
@@ -1607,6 +1629,15 @@ pub trait PlatformDispatcher: Send + Sync {
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
+    /// Registers file-backed fonts from disk so platforms can memory-map them
+    /// instead of holding full raw font buffers in heap or private commit.
+    fn add_font_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        let mut fonts = Vec::with_capacity(paths.len());
+        for path in paths {
+            fonts.push(Cow::Owned(std::fs::read(&path)?));
+        }
+        self.add_fonts(fonts)
+    }
     /// Installs a nonblocking sink for unresolved grapheme clusters.
     fn set_missing_glyph_sink(&self, _sink: Option<Arc<dyn MissingGlyphSink>>) {}
     /// Get all available font names.
@@ -1631,15 +1662,75 @@ pub trait PlatformTextSystem: Send + Sync {
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
+    /// marklore: computes raster bounds and rasterizes a glyph in a single
+    /// platform pass (avoiding duplicate glyph run analysis on DirectWrite).
+    ///
+    /// The bytes are returned only when the bitmap is exactly as large as the
+    /// bounds, which is the size callers give it. CoreText draws a glyph with a
+    /// subpixel offset one pixel wider; such a glyph comes back without bytes,
+    /// and `rasterize_glyph` then gives its bitmap together with its size.
+    fn rasterize_glyph_with_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Result<(Bounds<DevicePixels>, Option<Vec<u8>>)> {
+        let bounds = self.glyph_raster_bounds(params)?;
+        if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
+            return Ok((bounds, None));
+        }
+        let (size, bytes) = self.rasterize_glyph(params, bounds)?;
+        Ok((bounds, (size == bounds.size).then_some(bytes)))
+    }
     /// Layout a line of text with the given font runs.
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;
     /// Returns the recommended text rendering mode for the given font and size.
     fn recommended_rendering_mode(&self, _font_id: FontId, _font_size: Pixels)
     -> TextRenderingMode;
+    /// Returns the recommended text rendering mode for the given font, size, and display scale.
+    fn recommended_rendering_mode_for_scale(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+        _scale_factor: f32,
+    ) -> TextRenderingMode {
+        self.recommended_rendering_mode(font_id, font_size)
+    }
     /// Returns the dilation level to use for a glyph painted in the given color.
     fn glyph_dilation_for_color(&self, _color: Hsla) -> u8 {
         0
     }
+    /// Returns text system memory statistics for diagnostics/tests.
+    #[cfg(any(test, feature = "test-support"))]
+    fn mem_stats(&self) -> PlatformTextMemStats {
+        PlatformTextMemStats::default()
+    }
+}
+
+/// Text system memory statistics for diagnostics/tests.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct PlatformTextMemStats {
+    /// Number of resolved font faces cached on the platform side.
+    pub loaded_faces: usize,
+    /// Number of cached DirectWrite text format objects.
+    pub text_formats: usize,
+    /// Number of font descriptor to id mappings.
+    pub font_to_id: usize,
+}
+
+/// Window GPU memory statistics for diagnostics/tests.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct WindowGpuMemStats {
+    /// Live scroll-layer tile textures.
+    pub tile_cache_textures: usize,
+    /// Estimated GPU bytes in scroll-layer tile cache (including pool).
+    pub tile_cache_bytes: usize,
+    /// Pooled scroll-layer tile textures waiting for reuse.
+    pub tile_cache_pool: usize,
+    /// Live dynamic textures.
+    pub dynamic_textures: usize,
+    /// Estimated GPU bytes in dynamic textures.
+    pub dynamic_bytes: usize,
 }
 
 #[expect(missing_docs)]
@@ -1875,6 +1966,32 @@ pub trait PlatformAtlas {
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
     }
+
+    /// Returns atlas texture memory statistics for diagnostics/tests.
+    #[cfg(any(test, feature = "test-support"))]
+    fn mem_stats(&self) -> AtlasMemStats {
+        AtlasMemStats::default()
+    }
+}
+
+/// Sprite atlas texture statistics for diagnostics/tests.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct AtlasMemStats {
+    /// Number of monochrome (R8) atlas textures.
+    pub mono_textures: usize,
+    /// Total GPU bytes of monochrome atlas textures.
+    pub mono_bytes: usize,
+    /// Number of polychrome (BGRA8) atlas textures.
+    pub poly_textures: usize,
+    /// Total GPU bytes of polychrome atlas textures.
+    pub poly_bytes: usize,
+    /// Number of subpixel (RGBA8) atlas textures.
+    pub subpixel_textures: usize,
+    /// Total GPU bytes of subpixel atlas textures.
+    pub subpixel_bytes: usize,
+    /// Number of live cached atlas tiles.
+    pub tiles: usize,
 }
 
 #[doc(hidden)]

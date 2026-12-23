@@ -375,6 +375,19 @@ impl TextSystem {
         Ok(())
     }
 
+    /// Registers file-backed fonts from disk with the platform text system.
+    pub fn add_font_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        crate::fast::text::fonts_changed();
+        self.platform_text_system.add_font_files(paths)?;
+        self.font_ids_by_font.write().clear();
+        self.missing_glyph_reporter.reset();
+        self.font_generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
     /// Takes the receiver for missing-glyph reports.
     ///
     /// Only one receiver is available for each text system. Returns `None` when
@@ -398,6 +411,11 @@ impl TextSystem {
     #[cfg(test)]
     pub(crate) fn report_missing_glyphs_in_test(&self, missing_glyphs: Vec<MissingGlyph>) {
         self.missing_glyph_reporter.report(missing_glyphs);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn platform_mem_stats(&self) -> crate::PlatformTextMemStats {
+        self.platform_text_system.mem_stats()
     }
 
     /// Get the Font for the Font Id.
@@ -595,6 +613,7 @@ impl TextSystem {
     }
 
     /// Get the rasterized size and location of a specific, rendered glyph.
+    #[allow(dead_code)]
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         if let Some(bounds) = self.raster_bounds.read().get(params) {
             return Ok(*bounds);
@@ -609,6 +628,35 @@ impl TextSystem {
             raster_bounds.insert(params.clone(), bounds);
             Ok(bounds)
         }
+    }
+
+    /// marklore: returns cached raster bounds without invoking the platform.
+    pub(crate) fn cached_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Option<Bounds<DevicePixels>> {
+        self.raster_bounds.read().get(params).copied()
+    }
+
+    /// marklore: stores raster bounds computed by a combined raster pass or
+    /// background pre-rasterizer.
+    pub(crate) fn cache_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+        bounds: Bounds<DevicePixels>,
+    ) {
+        self.raster_bounds.write().insert(params.clone(), bounds);
+    }
+
+    /// marklore: removes candidates already present in `raster_bounds` under a
+    /// single shared read lock (avoids per-glyph lock traffic on background
+    /// pre-rasterization threads).
+    pub(crate) fn retain_uncached_raster_bounds(&self, candidates: &mut Vec<RenderGlyphParams>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let guard = self.raster_bounds.read();
+        candidates.retain(|params| !guard.contains_key(params));
     }
 
     pub(crate) fn rasterize_glyph_with_bounds(
@@ -627,6 +675,7 @@ impl TextSystem {
 
     /// Returns the text rendering mode recommended by the platform for the given font and size.
     /// The return value will never be [`TextRenderingMode::PlatformDefault`].
+    #[allow(dead_code)]
     pub(crate) fn recommended_rendering_mode(
         &self,
         font_id: FontId,
@@ -634,6 +683,17 @@ impl TextSystem {
     ) -> TextRenderingMode {
         self.platform_text_system
             .recommended_rendering_mode(font_id, font_size)
+    }
+
+    /// Returns the text rendering mode recommended by the platform for the given font, size, and display scale.
+    pub(crate) fn recommended_rendering_mode_for_scale(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+        scale_factor: f32,
+    ) -> TextRenderingMode {
+        self.platform_text_system
+            .recommended_rendering_mode_for_scale(font_id, font_size, scale_factor)
     }
 
     pub(crate) fn resolve_font_uncached(&self, font: &Font) -> FontId {
@@ -829,6 +889,62 @@ impl WindowTextSystem {
 
     pub(crate) fn truncate_layouts(&self, index: LineLayoutIndex) {
         self.line_layout_cache.truncate_layouts(index)
+    }
+
+    /// marklore: returns a thread-safe handle that pre-shapes lines off the UI
+    /// thread into the shared `RecentShapes` cache.
+    pub fn background_shaper(&self) -> crate::fast::text::BackgroundTextShaper {
+        crate::fast::text::BackgroundTextShaper::new(
+            Arc::clone(&self.text_system),
+            Arc::clone(&self.line_layout_cache.shaping),
+        )
+    }
+
+    /// marklore: returns cached raster bounds without calling the platform.
+    pub(crate) fn cached_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Option<Bounds<DevicePixels>> {
+        self.text_system.cached_raster_bounds(params)
+    }
+
+    /// marklore: computes raster bounds and rasterized bytes in a single pass,
+    /// preferring a background pre-rasterized bitmap when available.
+    pub(crate) fn rasterize_glyph_and_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Result<(Bounds<DevicePixels>, Option<Vec<u8>>)> {
+        if let Some((bounds, bytes)) = self.line_layout_cache.shaping.take_prerastered(params) {
+            self.text_system.cache_raster_bounds(params, bounds);
+            return Ok((bounds, bytes));
+        }
+        let (bounds, bytes) = self
+            .text_system
+            .platform_text_system
+            .rasterize_glyph_with_bounds(params)?;
+        self.text_system.cache_raster_bounds(params, bounds);
+        Ok((bounds, bytes))
+    }
+
+    /// marklore: rasterizes a glyph whose bounds are already cached, consuming
+    /// a background pre-rasterized bitmap if present.
+    pub(crate) fn rasterize_glyph_or_prerastered(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        if let Some((bounds, Some(bytes))) =
+            self.line_layout_cache.shaping.take_prerastered(params)
+        {
+            return Ok((bounds.size, bytes));
+        }
+        self.text_system
+            .rasterize_glyph_with_bounds(params, raster_bounds)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn platform_mem_stats(&self) -> crate::PlatformTextMemStats {
+        self.text_system.platform_mem_stats()
     }
 
     /// Shape the given line, at the given font_size, for painting to the screen.
@@ -1037,38 +1153,8 @@ impl WindowTextSystem {
     }
 
     fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
-        let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
-        font_runs.clear();
-
-        for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
-                last_run = Some(run);
-                true
-            };
-
-            let font_id = self.resolve_font(&run.font);
-            if let Some(font_run) = font_runs.last_mut()
-                && font_id == font_run.font_id
-                && !decoration_changed
-            {
-                font_run.len += run.len;
-            } else {
-                font_runs.push(FontRun {
-                    len: run.len,
-                    font_id,
-                });
-            }
-        }
-
+        collect_font_runs(|font| self.resolve_font(font), runs, &mut font_runs);
         font_runs
     }
 
@@ -1092,6 +1178,41 @@ impl WindowTextSystem {
     /// Returns the shaped layout width of an `em`.
     pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
         self.layout_width(font_id, font_size, 'm')
+    }
+}
+
+pub(crate) fn collect_font_runs(
+    resolve_font: impl Fn(&Font) -> FontId,
+    runs: &[TextRun],
+    font_runs: &mut Vec<FontRun>,
+) {
+    let mut last_run = None::<&TextRun>;
+    font_runs.clear();
+
+    for run in runs.iter() {
+        let decoration_changed = if let Some(last_run) = last_run
+            && last_run.color == run.color
+            && last_run.underline == run.underline
+            && last_run.strikethrough == run.strikethrough
+        {
+            false
+        } else {
+            last_run = Some(run);
+            true
+        };
+
+        let font_id = resolve_font(&run.font);
+        if let Some(font_run) = font_runs.last_mut()
+            && font_id == font_run.font_id
+            && !decoration_changed
+        {
+            font_run.len += run.len;
+        } else {
+            font_runs.push(FontRun {
+                len: run.len,
+                font_id,
+            });
+        }
     }
 }
 

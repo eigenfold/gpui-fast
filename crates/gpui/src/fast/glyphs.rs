@@ -187,10 +187,17 @@ impl Window {
             dilation,
         };
 
+        let mut pending_bytes: Option<Vec<u8>> = None;
         let (raster_bounds, tile, sprite_size) = match self.fast_glyph_bounds.lookup(&params) {
             Some(kept) => kept,
             None => {
-                let raster_bounds = self.text_system().raster_bounds(&params)?;
+                let raster_bounds = if let Some(bounds) = self.text_system().cached_raster_bounds(&params) {
+                    bounds
+                } else {
+                    let (bounds, bytes) = self.text_system().rasterize_glyph_and_bounds(&params)?;
+                    pending_bytes = bytes;
+                    bounds
+                };
                 self.fast_glyph_bounds.insert(&params, raster_bounds);
                 (raster_bounds, None, None)
             }
@@ -215,9 +222,12 @@ impl Window {
                     let tile = self
                         .sprite_atlas
                         .get_or_insert_with(params.clone().into(), &mut || {
-                            let (size, bytes) = self
-                                .text_system()
-                                .rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                            let (size, bytes) = match pending_bytes.take() {
+                                Some(bytes) => (raster_bounds.size, bytes),
+                                None => self
+                                    .text_system()
+                                    .rasterize_glyph_or_prerastered(&params, raster_bounds)?,
+                            };
                             Ok(Some((size, Cow::Owned(bytes))))
                         })?
                         .expect("Callback above only errors or returns Some");

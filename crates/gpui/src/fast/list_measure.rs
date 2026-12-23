@@ -55,6 +55,30 @@ use crate::{
 /// a width change left to measure, after the frame that shows the new width.
 pub(crate) const DEFERRED_MEASURE_BUDGET: Duration = Duration::from_millis(4);
 
+/// marklore: when a list with height hints has at most this many items, idle
+/// measurement refines every hinted item to its exact layout height; above it,
+/// only items without any height (`unknown_count`) or within the viewport
+/// lookahead window are measured in idle frames so large notes stay fast.
+pub(crate) const IDLE_HINT_REFINE_LIMIT: usize = 256;
+
+/// marklore: idle lookahead distance (viewports above and below the viewport)
+/// and per-frame wall-clock budget so upcoming blocks are measured before scroll.
+pub(crate) const IDLE_LOOKAHEAD_VIEWPORTS: f32 = 2.0;
+pub(crate) const IDLE_LOOKAHEAD_BUDGET: Duration = Duration::from_micros(1500);
+
+/// marklore: remaining items for idle measurement on `state`.
+pub(crate) fn idle_remaining(state: &StateInner) -> usize {
+    if !state.fast_measure.idle_on {
+        return 0;
+    }
+    let summary = state.items.summary();
+    if summary.count > IDLE_HINT_REFINE_LIMIT {
+        summary.unknown_count
+    } else {
+        summary.fast_unrendered.0
+    }
+}
+
 /// A list's measurement deferred by a width change, held by the list's state.
 pub(crate) struct DeferredMeasure {
     /// The index from which the items not yet measured at the new width are
@@ -74,6 +98,33 @@ pub(crate) struct DeferredMeasure {
     /// Whether this frame measured deferred items, so that one more frame
     /// shows what they changed.
     measured: bool,
+    /// marklore: whether this frame measured idle items (needs one trailing
+    /// `on_next_frame` settle notify, never `request_animation_frame`).
+    idle_measured: bool,
+    /// marklore: measure items not yet shown in idle frames
+    /// (`ListState::measure_in_idle_frames`).
+    pub(crate) idle_on: bool,
+    /// marklore: idle measurement waits while this is set.
+    pub(crate) idle_paused: bool,
+    /// marklore: where the idle measurement goes on from.
+    pub(crate) idle_next: Option<usize>,
+    /// marklore: how many items were still unmeasured when the last idle
+    /// pass ended (items not ready): a pass starts again only once that
+    /// changes.
+    pub(crate) idle_settled: Option<usize>,
+    /// marklore: `(scroll_top_item_ix, pending_in_lookahead)` when the current
+    /// viewport lookahead window was settled; invalidated on scroll or edits.
+    pub(crate) idle_lookahead_settled: Option<(usize, usize)>,
+    /// marklore: keep offscreen item height estimates while a live divider
+    /// drag resizes the list, deferring the full invalidation until release.
+    pub(crate) live_resize: bool,
+    /// marklore: a width change happened during `live_resize`, so release
+    /// must invalidate heights once.
+    pub(crate) live_resize_dirty: bool,
+    /// marklore: whether an `on_next_frame` continuation is already queued for
+    /// idle measurement (avoids `request_animation_frame` marking the owner
+    /// view as animating when scrolling starts).
+    pub(crate) idle_frame_scheduled: bool,
 }
 
 impl Default for DeferredMeasure {
@@ -84,8 +135,27 @@ impl Default for DeferredMeasure {
             pending_reveal: None,
             estimated_from: None,
             measured: false,
+            idle_measured: false,
+            idle_on: false,
+            idle_paused: false,
+            idle_next: None,
+            idle_settled: None,
+            idle_lookahead_settled: None,
+            live_resize: false,
+            live_resize_dirty: false,
+            idle_frame_scheduled: false,
         }
     }
+}
+
+/// marklore: during a live divider drag, keep existing offscreen item heights
+/// untouched and record that a full invalidation is owed at release.
+pub(crate) fn skips_width_invalidation(state: &mut StateInner) -> bool {
+    if !state.fast_measure.live_resize || state.last_layout_bounds.is_none() {
+        return false;
+    }
+    state.fast_measure.live_resize_dirty = true;
+    true
 }
 
 /// Called where a width change would forget every item's height. A list that
@@ -153,18 +223,293 @@ pub(crate) fn begin_prepaint(
             window,
             cx,
         );
+    state.fast_measure.idle_measured = state.fast_measure.estimated_from.is_none()
+        && measure_idle_items(
+            state,
+            bounds.size.width - padding.along(Axis::Horizontal),
+            render_item,
+            window,
+            cx,
+        );
     resolve_pending_reveal(state, bounds, &padding, render_item, window, cx);
+}
+
+/// marklore: range of items within `IDLE_LOOKAHEAD_VIEWPORTS` above and below
+/// the current viewport (`bounds`) using known sizes or height hints.
+fn lookahead_range(state: &StateInner, bounds: Bounds<Pixels>) -> std::ops::Range<usize> {
+    let count = state.items.summary().count;
+    if count == 0 || bounds.size.height <= px(0.) {
+        return 0..0;
+    }
+    let avg = state.average_item_height();
+    let top_pos = state.logical_scroll_top();
+    let top_ix = top_pos.item_ix.min(count);
+    let mut cursor = state.items.cursor::<Count>(());
+    cursor.seek(&Count(top_ix), Bias::Right);
+    let mut start = top_ix;
+    let mut above_left = bounds.size.height * IDLE_LOOKAHEAD_VIEWPORTS + top_pos.offset_in_item;
+    while start > 0 && above_left > px(0.) {
+        cursor.prev();
+        let Some(item) = cursor.item() else { break };
+        start -= 1;
+        above_left -= item.size_hint().map_or(avg, |s| s.height);
+    }
+    let mut end = top_ix;
+    cursor.seek(&Count(end), Bias::Right);
+    let mut below_left =
+        bounds.size.height * (1.0 + IDLE_LOOKAHEAD_VIEWPORTS) + top_pos.offset_in_item;
+    while end < count && below_left > px(0.) {
+        let Some(item) = cursor.item() else { break };
+        end += 1;
+        below_left -= item.size_hint().map_or(avg, |s| s.height);
+        cursor.next();
+    }
+    start..end
+}
+
+/// marklore: unmeasured items in `lookahead_range`, ordered nearest-first from
+/// the viewport (below first, then above).
+fn lookahead_candidates(state: &StateInner, bounds: Bounds<Pixels>) -> Vec<usize> {
+    let range = lookahead_range(state, bounds);
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let top_ix = state.logical_scroll_top().item_ix;
+    let mut below = Vec::new();
+    let mut above = Vec::new();
+    let mut cursor = state.items.cursor::<Count>(());
+    cursor.seek(&Count(range.start), Bias::Right);
+    for ix in range {
+        let Some(item) = cursor.item() else { break };
+        if item.size().is_none() {
+            if ix >= top_ix {
+                below.push(ix);
+            } else {
+                above.push(ix);
+            }
+        }
+        cursor.next();
+    }
+    above.reverse();
+    below.extend(above);
+    below
+}
+
+/// marklore: whether any unmeasured items remain in the `1.0vp` lookahead
+/// window around the viewport and idle lookahead is active.
+pub(crate) fn has_idle_lookahead(state: &StateInner) -> bool {
+    let m = &state.fast_measure;
+    if !m.idle_on || m.idle_paused || m.live_resize || m.next.is_some() {
+        return false;
+    }
+    let Some(bounds) = state.last_layout_bounds else {
+        return false;
+    };
+    let pending = lookahead_candidates(state, bounds).len();
+    pending > 0 && m.idle_lookahead_settled != Some((state.logical_scroll_top().item_ix, pending))
+}
+
+/// marklore: persist heights measured during layer overscan into `state.items`
+/// so subsequent frames treat those items as measured.
+pub(crate) fn record_measured_items(
+    state: &mut StateInner,
+    mut measured: Vec<(usize, crate::Size<Pixels>)>,
+    cx: &App,
+) {
+    if measured.is_empty() {
+        return;
+    }
+    measured.sort_unstable_by_key(|(ix, _)| *ix);
+    measured.dedup_by_key(|(ix, _)| *ix);
+    let mut replacements = Vec::with_capacity(measured.len());
+    let mut cursor = state.items.cursor::<Count>(());
+    for (ix, item_size) in measured {
+        cursor.seek(&Count(ix), Bias::Right);
+        if let Some(item) = cursor.item()
+            && item.size().is_none()
+        {
+            replacements.push((
+                ix,
+                item.with_measurement(item_size, state.is_item_ready(ix, cx)),
+            ));
+        }
+    }
+    drop(cursor);
+    replace_items(state, replacements);
+}
+
+/// marklore: measures items no frame has shown yet, prioritizing unmeasured
+/// items within `IDLE_LOOKAHEAD_VIEWPORTS` of the viewport nearest-first within
+/// `IDLE_LOOKAHEAD_BUDGET` (1.5 ms), then falling back to remaining unmeasured
+/// items (`unknown_count` on large hinted lists). Returns whether it measured any.
+fn measure_idle_items(
+    state: &mut StateInner,
+    available_width: Pixels,
+    render_item: &mut RenderItemFn,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let m = &state.fast_measure;
+    if !m.idle_on || m.idle_paused || m.live_resize || m.next.is_some() {
+        return false;
+    }
+    if let Some(bounds) = state.last_layout_bounds {
+        let top_ix = state.logical_scroll_top().item_ix;
+        let candidates = lookahead_candidates(state, bounds);
+        if !candidates.is_empty() && m.idle_lookahead_settled != Some((top_ix, candidates.len())) {
+            let deadline = Instant::now() + IDLE_LOOKAHEAD_BUDGET;
+            let available_item_space = size(
+                AvailableSpace::Definite(available_width),
+                AvailableSpace::MinContent,
+            );
+            let mut measured = Vec::new();
+            let mut finished = true;
+            for ix in candidates {
+                if !measured.is_empty() && Instant::now() >= deadline {
+                    finished = false;
+                    break;
+                }
+                let mut element = render_item(ix, window, cx);
+                let item_size = crate::fast::layout_key::layout_as_list_item(
+                    &mut element,
+                    ix,
+                    available_item_space,
+                    window,
+                    cx,
+                );
+                let ready = state.is_item_ready(ix, cx);
+                let mut cursor = state.items.cursor::<Count>(());
+                cursor.seek(&Count(ix), Bias::Right);
+                if let Some(item) = cursor.item() {
+                    measured.push((ix, item.with_measurement(item_size, ready)));
+                }
+            }
+            let any_measured = !measured.is_empty();
+            measured.sort_unstable_by_key(|(ix, _)| *ix);
+            replace_items(state, measured);
+            if finished {
+                let remaining = lookahead_candidates(state, bounds).len();
+                state.fast_measure.idle_lookahead_settled =
+                    (remaining > 0).then_some((top_ix, remaining));
+            } else {
+                state.fast_measure.idle_lookahead_settled = None;
+            }
+            return any_measured;
+        }
+    }
+    let m = &mut state.fast_measure;
+    if !m.idle_on || m.idle_paused || m.live_resize || m.next.is_some() {
+        return false;
+    }
+    let unknown_only = state.items.summary().count > IDLE_HINT_REFINE_LIMIT;
+    let pending = if unknown_only {
+        state.items.summary().unknown_count
+    } else {
+        state.items.summary().fast_unrendered.0
+    };
+    let next = match m.idle_next {
+        Some(next) => next,
+        None => {
+            if pending == 0 || m.idle_settled == Some(pending) {
+                return false;
+            }
+            0
+        }
+    };
+
+    let deadline = Instant::now() + m.budget;
+    let available_item_space = size(
+        AvailableSpace::Definite(available_width),
+        AvailableSpace::MinContent,
+    );
+    let mut measured = Vec::new();
+    let mut resume = None;
+    let mut cursor = state.items.filter::<_, Count>((), |summary: &ListItemSummary| {
+        if unknown_only {
+            summary.unknown_count > 0
+        } else {
+            summary.fast_unrendered.0 > 0
+        }
+    });
+    cursor.next();
+    while let Some(item) = cursor.item() {
+        let ix = cursor.start().0;
+        if ix >= next {
+            if !measured.is_empty() && Instant::now() >= deadline {
+                resume = Some(ix);
+                break;
+            }
+            let mut element = render_item(ix, window, cx);
+            let item_size = crate::fast::layout_key::layout_as_list_item(
+                &mut element,
+                ix,
+                available_item_space,
+                window,
+                cx,
+            );
+            measured.push((
+                ix,
+                item.with_measurement(item_size, state.is_item_ready(ix, cx)),
+            ));
+        }
+        cursor.next();
+    }
+    drop(cursor);
+
+    let any_measured = !measured.is_empty();
+    replace_items(state, measured);
+    state.fast_measure.idle_next = resume;
+    if resume.is_none() {
+        let remaining = if unknown_only {
+            state.items.summary().unknown_count
+        } else {
+            state.items.summary().fast_unrendered.0
+        };
+        state.fast_measure.idle_settled = Some(remaining);
+    }
+    any_measured
 }
 
 /// Called once the list has laid out the items it shows: scales the estimates
 /// a width change in this frame left, and requests a frame while there is
 /// more to measure, and one more after the last measurement.
-pub(crate) fn end_prepaint(state: &mut StateInner, window: &mut Window) {
+pub(crate) fn end_prepaint(
+    state: &mut StateInner,
+    list_state: crate::ListState,
+    window: &mut Window,
+) {
     if let Some(old_items) = state.fast_measure.estimated_from.take() {
         rescale_estimates(state, &old_items);
     }
+    if state.fast_measure.live_resize {
+        return;
+    }
     if state.fast_measure.next.is_some() || state.fast_measure.measured {
         window.request_animation_frame();
+        return;
+    }
+    let idle_follow = (state.fast_measure.idle_measured
+        || state.fast_measure.idle_next.is_some()
+        || has_idle_lookahead(state))
+        && !state.fast_measure.idle_paused;
+    if idle_follow && !state.fast_measure.idle_frame_scheduled {
+        let was_measured = state.fast_measure.idle_measured;
+        state.fast_measure.idle_frame_scheduled = true;
+        let view = window.current_view();
+        window.on_next_frame(move |_, cx| {
+            let should_notify = {
+                let mut inner = list_state.0.borrow_mut();
+                inner.fast_measure.idle_frame_scheduled = false;
+                !inner.fast_measure.idle_paused
+                    && !inner.fast_measure.live_resize
+                    && (was_measured
+                        || inner.fast_measure.idle_next.is_some()
+                        || has_idle_lookahead(&inner))
+            };
+            if should_notify {
+                cx.notify(view);
+            }
+        });
     }
 }
 
@@ -254,8 +599,10 @@ fn measure_deferred_items(
     let Some(next) = state.fast_measure.next else {
         return false;
     };
-    if state.measuring_behavior != ListMeasuringBehavior::Measure(true) {
-        // A full measurement is due, which measures these items too.
+    if state.fast_measure.live_resize
+        || state.measuring_behavior != ListMeasuringBehavior::Measure(true)
+    {
+        // A full measurement is due (or a live resize is active).
         return false;
     }
 

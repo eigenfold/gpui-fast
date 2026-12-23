@@ -1,5 +1,5 @@
 use crate::{
-    AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
+    AssetSource, DevicePixels, IsZero, Pixels, RenderImage, Result, SharedString, Size, px,
     swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use std::{
     hash::Hash,
     path::Path,
-    sync::{Arc, LazyLock, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
 const EMOJI_FONT_FAMILIES: &[&str] = cfg_select! {
@@ -93,6 +93,14 @@ pub struct SvgRenderer {
 /// scales should retain this value to avoid re-paying the parse cost.
 pub struct ParsedSvg(usvg::Tree);
 
+impl ParsedSvg {
+    /// The intrinsic SVG viewport at 1×, before allocating a bitmap.
+    pub fn size(&self) -> Size<Pixels> {
+        let size = self.0.size();
+        Size::new(px(size.width()), px(size.height()))
+    }
+}
+
 /// The font of an SVG `<text>` element, as the values of its presentation attributes.
 #[derive(Clone, Copy, Debug)]
 pub struct SvgTextFont<'a> {
@@ -126,16 +134,8 @@ impl From<f32> for SvgSize {
 impl SvgRenderer {
     /// Creates a new SVG renderer with the provided asset source.
     pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
-        static SYSTEM_FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        });
-
-        // Build the enriched font DB lazily on first SVG render rather than
-        // eagerly at construction time. This avoids the expensive deep-clone
-        // of the system font database for code paths that never render SVGs
-        // (e.g. tests).
+        // Build the font DB lazily once on first SVG render rather than keeping
+        // a duplicate global SYSTEM_FONT_DB copy cloned into enriched_fontdb.
         let enriched_fontdb = Arc::new(OnceLock::<Mutex<FontDatabase>>::new());
 
         let default_font_resolver = usvg::FontResolver::default_font_selector();
@@ -144,7 +144,8 @@ impl SvgRenderer {
             let enriched_fontdb = enriched_fontdb.clone();
             move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
                 let fontdb = enriched_fontdb.get_or_init(|| {
-                    let mut db = (**SYSTEM_FONT_DB).clone();
+                    let mut db = usvg::fontdb::Database::new();
+                    db.load_system_fonts();
                     load_bundled_fonts(&*asset_source, &mut db);
                     fix_generic_font_families(&mut db);
                     Mutex::new(FontDatabase {
@@ -212,6 +213,23 @@ impl SvgRenderer {
     /// Parses SVG data into a [`ParsedSvg`] that can be rasterized at any scale.
     pub fn parse_svg(&self, bytes: &[u8]) -> Result<ParsedSvg, usvg::Error> {
         usvg::Tree::from_data(bytes, &self.usvg_options).map(ParsedSvg)
+    }
+
+    /// Parses an SVG image without letting its references open additional files.
+    pub fn parse_svg_without_file_images(&self, bytes: &[u8]) -> Result<ParsedSvg, usvg::Error> {
+        let fonts = &self.usvg_options.font_resolver;
+        let options = usvg::Options {
+            font_resolver: usvg::FontResolver {
+                select_font: Box::new(|font, db| (fonts.select_font)(font, db)),
+                select_fallback: Box::new(|ch, used, db| (fonts.select_fallback)(ch, used, db)),
+            },
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_string: Box::new(|_, _| None),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        usvg::Tree::from_data(bytes, &options).map(ParsedSvg)
     }
 
     /// Returns the advance of `text` drawn by this renderer as a single line of SVG `<text>`.
@@ -352,7 +370,7 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
     Ok(pixmap)
 }
 
-const MAX_OWNED_FONT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_OWNED_FONT_BYTES: u64 = 0;
 
 struct FontDatabase {
     database: Arc<usvg::fontdb::Database>,

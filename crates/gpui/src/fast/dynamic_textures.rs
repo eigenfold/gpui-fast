@@ -219,13 +219,28 @@ fn live_textures() -> parking_lot::MappedMutexGuard<'static, HashMap<DynamicText
     })
 }
 
+/// Advances a dynamic texture version without setting [`crate::scene::IMAGE_ANIM_PAD_FLAG`]
+/// or returning zero.
+#[inline]
+#[doc(hidden)]
+pub fn next_dynamic_texture_version(version: u32) -> u32 {
+    (version.wrapping_add(1) & !crate::scene::IMAGE_ANIM_PAD_FLAG).max(1)
+}
+
+/// Returns whether `pad` carries [`crate::scene::IMAGE_ANIM_PAD_FLAG`].
+#[inline]
+#[doc(hidden)]
+pub fn has_image_anim_pad_flag(pad: u32) -> bool {
+    crate::scene::image_animation_index(pad).is_some()
+}
+
 /// The version a sprite painted now must carry: a changing texture version,
 /// so a cached frame holding a sprite of a refreshed texture is told apart
 /// from the new one.
 fn painted_version(id: DynamicTextureId) -> u32 {
-    live_textures()
-        .get(&id)
-        .map_or(1, |state| state.version.max(1))
+    live_textures().get(&id).map_or(1, |state| {
+        (state.version & !crate::scene::IMAGE_ANIM_PAD_FLAG).max(1)
+    })
 }
 
 /// Allocates a mutable BGRA8 texture.
@@ -326,7 +341,7 @@ pub(crate) fn update(
         .update_texture(texture.id, bounds, &packed)
         .with_context(|| format!("failed to update dynamic texture {texture:?}"))?;
     if let Some(state) = live_textures().get_mut(&texture.id) {
-        state.version = state.version.wrapping_add(1).max(1);
+        state.version = next_dynamic_texture_version(state.version);
     }
 
     Ok(())
@@ -339,7 +354,7 @@ pub(crate) fn mark_written(texture: DynamicTexture) -> Result<()> {
     let state = textures
         .get_mut(&texture.id)
         .context("unknown dynamic texture")?;
-    state.version = state.version.wrapping_add(1).max(1);
+    state.version = next_dynamic_texture_version(state.version);
     Ok(())
 }
 
@@ -1135,5 +1150,36 @@ mod tests {
         assert_eq!(&*repacked, &[1, 2, 3, 4, 5, 6, 7, 8]);
 
         remove(texture);
+    }
+
+    #[test]
+    fn version_wraps_without_setting_image_anim_flag() {
+        let (_lock, _mock) = fresh_mock();
+        assert_eq!(super::next_dynamic_texture_version(0x7FFF_FFFE), 0x7FFF_FFFF);
+        assert_eq!(super::next_dynamic_texture_version(0x7FFF_FFFF), 1);
+        assert_eq!(super::next_dynamic_texture_version(0x8000_0000), 1);
+        assert_eq!(super::next_dynamic_texture_version(u32::MAX), 1);
+
+        let upload = create(size_of(4, 4), &packed_bytes(4, 4), 16).expect("created");
+        super::live_textures()
+            .get_mut(&upload.id)
+            .expect("live")
+            .version = 0x7FFF_FFFF;
+        update(upload, bounds_at((0, 0), 4, 4), &packed_bytes(4, 4), 16).expect("updated");
+        let v = painted_version(upload.id);
+        assert_eq!(v, 1);
+        assert!(!super::has_image_anim_pad_flag(v));
+        remove(upload);
+
+        let gpu = DynamicTexture::new_gpu(size_of(4, 4)).expect("gpu");
+        super::live_textures()
+            .get_mut(&gpu.id)
+            .expect("live")
+            .version = 0x7FFF_FFFF;
+        mark_written(gpu).expect("marked");
+        let v = painted_version(gpu.id);
+        assert_eq!(v, 1);
+        assert!(!super::has_image_anim_pad_flag(v));
+        gpu.remove();
     }
 }

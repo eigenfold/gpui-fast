@@ -395,6 +395,22 @@ impl TileCache {
     pub(crate) fn sampler(&self) -> &Option<ID3D11SamplerState> {
         &self.sampler
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn mem_stats(&self) -> (usize, usize, usize) {
+        let mut live = 0usize;
+        let mut bytes = 0usize;
+        for tile in self.tiles.values() {
+            if tile.texture.is_some() {
+                live += 1;
+                bytes += tile_bytes(tile.tile_size) as usize;
+            }
+        }
+        for tex in &self.pool {
+            bytes += tile_bytes(tex.size) as usize;
+        }
+        (live, bytes, self.pool.len())
+    }
 }
 
 fn create_point_sampler(device: &ID3D11Device) -> Result<Option<ID3D11SamplerState>> {

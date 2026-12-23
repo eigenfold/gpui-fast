@@ -55,6 +55,8 @@ pub(crate) struct WindowsWindowState {
     pub(crate) window_theme: RefCell<Option<Owned<HTHEME>>>,
     pub(crate) appearance: Cell<WindowAppearance>,
     pub(crate) background_appearance: Cell<WindowBackgroundAppearance>,
+    #[cfg(feature = "d3d11")]
+    pub(crate) theme_gen: Cell<u64>,
     pub(crate) scale_factor: Cell<f32>,
     pub(crate) restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -70,6 +72,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) mouse_tracking: Cell<bool>,
     pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
     pub(crate) fast_teardown: crate::fast::teardown::Teardown,
+    pub(crate) fast_resize_background: crate::fast::resize_background::ResizeBackground,
     pub(crate) direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -183,6 +186,8 @@ impl WindowsWindowState {
             window_theme: RefCell::new(None),
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
+            #[cfg(feature = "d3d11")]
+            theme_gen: Cell::new(crate::window_theme::generation()),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -198,6 +203,7 @@ impl WindowsWindowState {
             mouse_tracking: Cell::new(false),
             last_visibility: Cell::new(None),
             fast_teardown: crate::fast::teardown::Teardown::default(),
+            fast_resize_background: Default::default(),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -423,6 +429,7 @@ pub(crate) struct Callbacks {
     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+    pub(crate) reduce_motion_changed: Cell<Option<Box<dyn FnMut(bool)>>>,
 }
 
 struct WindowCreateContext {
@@ -628,7 +635,11 @@ impl WindowsWindow {
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
-        configure_dwm_dark_mode(hwnd, appearance);
+        #[cfg(feature = "d3d11")]
+        let applied_appearance = crate::window_theme::appearance_override(appearance);
+        #[cfg(not(feature = "d3d11"))]
+        let applied_appearance = appearance;
+        configure_dwm_dark_mode(hwnd, applied_appearance);
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
         }
@@ -740,7 +751,9 @@ impl PlatformWindow for WindowsWindow {
                         bounds.origin.y.0,
                         rect.right - rect.left,
                         rect.bottom - rect.top,
-                        SWP_NOMOVE,
+                        // marklore: never activate or raise the window on a
+                        // resize; a hidden scripted window took keyboard focus.
+                        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -1102,7 +1115,30 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
+    fn should_reduce_motion(&self) -> bool {
+        !self.inner.system_settings().client_area_animation.get()
+    }
+
+    fn on_reduce_motion_changed(&self, callback: Box<dyn FnMut(bool)>) {
+        self.inner
+            .state
+            .callbacks
+            .reduce_motion_changed
+            .set(Some(callback));
+    }
+
     fn draw(&self, scene: &Scene) {
+        #[cfg(feature = "d3d11")]
+        if !self.state.fast_teardown.destroyed() {
+            let theme_gen = crate::window_theme::generation();
+            if theme_gen != self.state.theme_gen.get() {
+                self.state.theme_gen.set(theme_gen);
+                configure_dwm_dark_mode(
+                    self.inner.hwnd,
+                    crate::window_theme::appearance_override(self.state.appearance.get()),
+                );
+            }
+        }
         crate::fast::teardown::draw(self, scene);
     }
 
@@ -1129,14 +1165,43 @@ impl PlatformWindow for WindowsWindow {
 
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        // Marklore patch (vendor/PATCHES.md): a window never shown gets no
+        // WM_SIZE, so its render target stays 1x1; size it to the window.
+        let logical = self.state.logical_size.get();
+        let scale = self.state.scale_factor.get();
+        let device = size(
+            DevicePixels((f32::from(logical.width) * scale).round() as i32),
+            DevicePixels((f32::from(logical.height) * scale).round() as i32),
+        );
+        self.state.renderer.borrow_mut().resize(device);
         self.state
             .renderer
             .borrow_mut()
             .render_to_image(scene, self.state.background_appearance.get())
     }
 
+    #[cfg(feature = "test-support")]
+    fn present_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        let logical = self.state.logical_size.get();
+        let scale = self.state.scale_factor.get();
+        let device = size(
+            DevicePixels((f32::from(logical.width) * scale).round() as i32),
+            DevicePixels((f32::from(logical.height) * scale).round() as i32),
+        );
+        self.state.renderer.borrow_mut().resize(device);
+        self.state
+            .renderer
+            .borrow_mut()
+            .present_to_image(scene, self.state.background_appearance.get())
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.state.renderer.borrow().sprite_atlas()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn gpu_mem_stats(&self) -> WindowGpuMemStats {
+        self.state.renderer.borrow().gpu_mem_stats()
     }
 
     fn get_raw_handle(&self) -> HWND {
@@ -1660,6 +1725,9 @@ fn register_window_class(icon_handle: HICON) {
             lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
             style: CS_HREDRAW | CS_VREDRAW,
             hInstance: get_module_handle().into(),
+            #[cfg(feature = "d3d11")]
+            hbrBackground: unsafe { CreateSolidBrush(crate::window_theme::colorref()) },
+            #[cfg(not(feature = "d3d11"))]
             hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x00000000)) },
             ..Default::default()
         };

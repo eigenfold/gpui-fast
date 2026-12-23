@@ -445,7 +445,7 @@ fn replay(window: &mut Window, source: &Source, delta: Point<Pixels>) {
             }
             Op::Focusable(node, focus) => {
                 window.a11y.set_focusable(node, focus);
-                if focus.is_focused(window) {
+                if crate::fast::focus::is_focused_untracked(focus, window) {
                     window.a11y.set_focus(node);
                 }
             }

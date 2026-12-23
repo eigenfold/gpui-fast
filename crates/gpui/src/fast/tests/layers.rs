@@ -240,6 +240,7 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
             LayerPart::Row {
                 bounds: Some(reach.unwrap_or_default()),
                 operations: Rc::new(operations),
+                animations: Vec::new(),
             }
         })
         .collect();
@@ -369,6 +370,7 @@ fn flat_layer_replay_records_only_row_operations() {
     let mut part = LayerPart::Row {
         bounds: Some(bounds),
         operations: Rc::new(row.paint_operations),
+        animations: row.image_animations,
     };
     let row = LayerContent::from_parts(std::iter::once(&mut part));
     let single = row.scene().unwrap();

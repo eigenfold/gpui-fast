@@ -51,10 +51,13 @@ use crate::{
             reuse,
             scene::{LayerContent, LayerPart, move_primitive},
             tiles::{part_bounds, part_tile_hashes},
+            trace,
         },
     },
     point, px,
-    scene::{PaintOperation, Primitive},
+    scene::{
+        IMAGE_ANIM_PAD_FLAG, ImageAnimation, PaintOperation, Primitive, image_animation_index,
+    },
     size,
 };
 use gpui_util::collections::FxHashMap;
@@ -69,6 +72,11 @@ use std::{
 
 /// Whether virtual lists get scroll layers.
 pub(crate) const LIST_LAYERS: bool = true;
+/// marklore: overscan margin (fraction of viewport height above and below) for replayed list layers.
+const LIST_OVERSCAN_VIEWPORTS: f32 = 1.0;
+/// marklore: wall-clock prepaint budget for offscreen overscan rows per frame so
+/// newly exposed overscan work smooths across scroll frames instead of spiking.
+const OVERSCAN_PREPAINT_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
 
 /// Whether a virtual list may use its layer this frame: layers are active,
 /// and accessibility is not, as a list's layer holds rows its viewport
@@ -119,6 +127,10 @@ pub(crate) struct LayerRows {
     /// it has as many in the frame being drawn.
     item_count: Option<usize>,
     pub(crate) items_changed: bool,
+    /// marklore: last `StateInner::content_gen` seen for this `list`, and whether
+    /// it changed between the previous frame and the frame being drawn.
+    content_gen: Option<u64>,
+    pub(crate) content_changed: bool,
 }
 
 impl LayerRows {
@@ -131,6 +143,8 @@ impl LayerRows {
         self.rows.clear();
         self.added_since_repaint = 0;
         self.last_translation = None;
+        self.content_gen = None;
+        self.content_changed = false;
     }
 
     /// Whether the rows the layer holds, `needed` of them from now on, are
@@ -919,7 +933,7 @@ pub(crate) fn begin_uniform_list(
         }
         return Rows(None);
     }
-    let overscan = (viewport.size.height * paint::OVERSCAN_VIEWPORTS / item_height)
+    let overscan = (viewport.size.height * LIST_OVERSCAN_VIEWPORTS / item_height)
         .ceil()
         .max(1.) as usize;
     let needed = needed_rows(visible, overscan, item_count);
@@ -1045,7 +1059,7 @@ pub(crate) fn begin_uniform_list(
         let carried = frame_mut(window, id)
             .map(|frame| frame.carried.clone())
             .unwrap_or_default();
-        carry_prepaint_rows(window, id, &carried);
+        carry_prepaint_rows(window, cx, id, &carried);
     }
     Rows(Some(plan))
 }
@@ -1119,7 +1133,9 @@ pub(crate) fn spanned_render_item(
         cx.entities.mark_access_boundary();
         let start = reads_len();
         let states = window.next_frame.accessed_element_states.len();
+        let step = trace::step(window);
         let element = render_item(ix, window, cx);
+        trace::rendered(ix, step);
         RENDERED_ROW.set(Some((ix, start, states)));
         element
     })
@@ -1204,7 +1220,12 @@ pub(crate) fn held_row_view(window: &Window, id: &GlobalElementId, view: EntityI
 /// Carries into the frame being drawn the prepaint records of `carried`,
 /// rows the layer of the list `id` keeps this frame, where prepainting them
 /// would add them, their hitboxes moved by the scroll since each was painted.
-fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId, carried: &[usize]) {
+fn carry_prepaint_rows(
+    window: &mut Window,
+    cx: &mut App,
+    id: &GlobalElementId,
+    carried: &[usize],
+) {
     let scale_factor = window.scale_factor();
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
         return;
@@ -1253,6 +1274,7 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId, carried: &[usi
         }
         row.prepaint = reuse::carry_prepaint_records(
             window,
+            cx,
             &row.prepaint,
             &row.hitboxes,
             None,
@@ -1478,7 +1500,7 @@ fn keep_view_rows(
     frame.carried.sort_unstable();
     frame.kept = kept.clone();
     let kept: Vec<usize> = kept.into_iter().collect();
-    carry_prepaint_rows(window, &id, &kept);
+    carry_prepaint_rows(window, cx, &id, &kept);
 }
 
 /// `rows`, in order, as runs of consecutive rows.
@@ -2036,8 +2058,14 @@ pub(crate) fn begin_list(
     // A view rendering again and splicing its list moves its rows to other
     // indices: they are not only rendered again, but painted afresh.
     let item_count = state.items.summary().count;
+    let content_gen = state.content_gen;
     if let Some(layer) = window.fast_layers.layers.get_mut(&id) {
         layer.rows.items_changed = layer.rows.item_count.replace(item_count) != Some(item_count);
+        layer.rows.content_changed = layer
+            .rows
+            .content_gen
+            .replace(content_gen)
+            .is_some_and(|prev| prev != content_gen);
     }
     // A list lays out its rows itself, and is not taken for changed when a
     // row is measured for the first time: its rows are checked where they
@@ -2046,6 +2074,9 @@ pub(crate) fn begin_list(
     let decision = input::decide(window, &id, decision);
     // Remembered as painted, for its scrolls to be told apart.
     invalidate::painted_list(window, &id, &version);
+    if let Some(layer) = window.fast_layers.layers.get_mut(&id) {
+        layer.rows.content_gen = Some(content_gen);
+    }
     if decision == Decision::Bypass {
         return;
     }
@@ -2339,9 +2370,10 @@ pub(crate) fn end_list(
     render_item: &mut crate::RenderItemFn,
     bounds: Bounds<Pixels>,
     padding: crate::Edges<Pixels>,
-) {
+    prepaint_t0: std::time::Instant,
+) -> (Vec<(usize, Size<Pixels>)>, Option<Range<usize>>) {
     if !LIST_LAYERS {
-        return;
+        return (Vec::new(), None);
     }
     // Rows are laid out within the list's horizontal content insets.
     let item_width = bounds.size.width - padding.left - padding.right;
@@ -2350,20 +2382,20 @@ pub(crate) fn end_list(
         Some(painting) => painting.id.clone(),
         None => {
             note_shown_without_layer(window, state, bounds);
-            return;
+            return (Vec::new(), None);
         }
     };
     if frame_mut(window, &id).is_none_or(|frame| frame.list != list) {
-        return;
+        return (Vec::new(), None);
     }
     end_row(window, list);
     let scale_factor = window.scale_factor();
     let Some(layer) = window.fast_layers.layers.get_mut(&id) else {
-        return;
+        return (Vec::new(), None);
     };
     let rows = &mut layer.rows;
     let Some(frame) = rows.frame.as_mut() else {
-        return;
+        return (Vec::new(), None);
     };
     let Some((anchor, anchor_origin)) = frame.anchor else {
         // No row was shown: nothing is painted into the layer.
@@ -2372,7 +2404,7 @@ pub(crate) fn end_list(
         if let Some(layer) = window.fast_layers.layers.get_mut(&id) {
             layer.rows.frame = None;
         }
-        return;
+        return (Vec::new(), None);
     };
     let item_count = state.items.summary().count;
     let viewport = frame.viewport;
@@ -2440,7 +2472,7 @@ pub(crate) fn end_list(
     };
     let extent = match mode {
         Mode::Repaint if !promoting => Pixels::ZERO,
-        _ => viewport.size.height * paint::OVERSCAN_VIEWPORTS,
+        _ => viewport.size.height * LIST_OVERSCAN_VIEWPORTS,
     };
     let (top, bottom) = (viewport.top() - extent, viewport.bottom() + extent);
     let available = crate::size(
@@ -2449,10 +2481,12 @@ pub(crate) fn end_list(
     );
     let mut rendered: FxHashMap<usize, AnyElement> = FxHashMap::default();
     let mut tops: BTreeMap<usize, (Pixels, Pixels)> = BTreeMap::new();
+    let mut newly_measured: Vec<(usize, Size<Pixels>)> = Vec::new();
     let mut height_of = |row: usize,
                          window: &mut Window,
                          cx: &mut App,
-                         rendered: &mut FxHashMap<usize, AnyElement>|
+                         rendered: &mut FxHashMap<usize, AnyElement>,
+                         newly_measured: &mut Vec<(usize, Size<Pixels>)>|
      -> Pixels {
         let rows = &window.fast_layers.layers[&id].rows.rows;
         if let Some(height) = row_height(state, rows, row, scale_factor) {
@@ -2461,13 +2495,14 @@ pub(crate) fn end_list(
         let mut element = render_item(row, window, cx);
         let size =
             crate::fast::layout_key::layout_as_list_item(&mut element, row, available, window, cx);
+        newly_measured.push((row, size));
         rendered.insert(row, element);
         size.height
     };
     let mut missing = Pixels::ZERO;
     let (mut end, mut end_y) = (anchor, anchor_origin.y);
     while end < item_count && end_y < viewport.bottom() {
-        let height = height_of(end, window, cx, &mut rendered);
+        let height = height_of(end, window, cx, &mut rendered, &mut newly_measured);
         tops.insert(end, (end_y, height));
         if !held.contains(&end) {
             missing += height;
@@ -2478,7 +2513,7 @@ pub(crate) fn end_list(
     let (mut start, mut start_y) = (anchor, anchor_origin.y);
     while start > 0 && start_y > viewport.top() {
         start -= 1;
-        let height = height_of(start, window, cx, &mut rendered);
+        let height = height_of(start, window, cx, &mut rendered, &mut newly_measured);
         start_y -= height;
         tops.insert(start, (start_y, height));
         if !held.contains(&start) {
@@ -2496,38 +2531,49 @@ pub(crate) fn end_list(
         Mode::Repaint => (Pixels::ZERO, Pixels::ZERO),
     };
     // A row the layer lacks is added only if it fits what is left, or was
-    // rendered to learn its height: that is paid for already.
-    let mut left = end_budget;
-    while end < item_count && end_y < bottom {
-        if !held.contains(&end) && left <= Pixels::ZERO {
-            break;
-        }
-        let height = height_of(end, window, cx, &mut rendered);
-        if !held.contains(&end) {
-            if height > left && !rendered.contains_key(&end) {
-                break;
+    // rendered to learn its height: that is paid for already. Share the
+    // frame's prepaint+overscan budget so lookahead work smooths across frames.
+    let order = if toward_end == Some(false) { [false, true] } else { [true, false] };
+    for walk_end in order {
+        if walk_end {
+            let mut left = end_budget;
+            while end < item_count && end_y < bottom {
+                if !held.contains(&end)
+                    && (left <= Pixels::ZERO || prepaint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET)
+                {
+                    break;
+                }
+                let height = height_of(end, window, cx, &mut rendered, &mut newly_measured);
+                if !held.contains(&end) {
+                    if height > left && !rendered.contains_key(&end) {
+                        break;
+                    }
+                    left -= height;
+                }
+                tops.insert(end, (end_y, height));
+                end_y += height;
+                end += 1;
             }
-            left -= height;
-        }
-        tops.insert(end, (end_y, height));
-        end_y += height;
-        end += 1;
-    }
-    let mut left = start_budget;
-    while start > 0 && start_y > top {
-        if !held.contains(&(start - 1)) && left <= Pixels::ZERO {
-            break;
-        }
-        let height = height_of(start - 1, window, cx, &mut rendered);
-        if !held.contains(&(start - 1)) {
-            if height > left && !rendered.contains_key(&(start - 1)) {
-                break;
+        } else {
+            let mut left = start_budget;
+            while start > 0 && start_y > top {
+                if !held.contains(&(start - 1))
+                    && (left <= Pixels::ZERO || prepaint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET)
+                {
+                    break;
+                }
+                let height = height_of(start - 1, window, cx, &mut rendered, &mut newly_measured);
+                if !held.contains(&(start - 1)) {
+                    if height > left && !rendered.contains_key(&(start - 1)) {
+                        break;
+                    }
+                    left -= height;
+                }
+                start -= 1;
+                start_y -= height;
+                tops.insert(start, (start_y, height));
             }
-            left -= height;
         }
-        start -= 1;
-        start_y -= height;
-        tops.insert(start, (start_y, height));
     }
     let mut needed = start..end;
 
@@ -2572,6 +2618,7 @@ pub(crate) fn end_list(
             .collect(),
         Mode::Repaint => BTreeSet::new(),
     };
+    let renewed = frame.mode == Mode::Extend && due_for_repaint;
     if frame.mode == Mode::Extend {
         if due_for_repaint {
             // Painted afresh for having added too many rows while it only
@@ -2596,6 +2643,11 @@ pub(crate) fn end_list(
         // Painted afresh, but for the rows leaving the viewport.
         Mode::Repaint => (BTreeSet::new(), frame.leaving.clone()),
     };
+    trace::note_layer(match frame.mode {
+        Mode::Extend => trace::ListLayerUse::Extended,
+        Mode::Repaint if renewed => trace::ListLayerUse::Renewed,
+        Mode::Repaint => trace::ListLayerUse::Repainted,
+    });
     let plan = plan(&unrendered, needed.clone());
     let slot = |(top, height): (Pixels, Pixels)| Bounds {
         origin: point(anchor_origin.x, top),
@@ -2612,6 +2664,7 @@ pub(crate) fn end_list(
         Mode::Repaint => needed.clone(),
     };
     frame.carried = held.range(frame.retain.clone()).copied().collect();
+    trace::note_kept(frame.carried.len());
     frame.needed = needed;
     let mut painted_region = viewport;
     if let (Some(first), Some(last)) = (tops.values().next(), tops.values().last()) {
@@ -2623,23 +2676,42 @@ pub(crate) fn end_list(
         frame.translation = Point::default();
         frame.stale.clear();
     }
-    let to_prepaint: Vec<(usize, Pixels)> = frame
+    let mut to_prepaint: Vec<(usize, Pixels)> = frame
         .slots
         .iter()
         .filter(|(row, _)| !prepainted.contains(row))
         .map(|(row, slot)| (*row, slot.origin.y))
         .collect();
+    to_prepaint.sort_by(|&(row_a, top_a), &(row_b, top_b)| {
+        let dist = |row: usize, top: Pixels| -> f32 {
+            let (_, h) = tops[&row];
+            if top + h <= viewport.top() {
+                (viewport.top() - (top + h)).0
+            } else if top >= viewport.bottom() {
+                (top - viewport.bottom()).0
+            } else {
+                -1.0
+            }
+        };
+        dist(row_a, top_a).total_cmp(&dist(row_b, top_b)).then_with(|| row_a.cmp(&row_b))
+    });
     if let Some(painting) = window.fast_layers.painting.as_mut() {
         painting.painted_region = painted_region;
     }
     let carried = frame_mut(window, &id)
         .map(|frame| frame.carried.clone())
         .unwrap_or_default();
-    carry_prepaint_rows(window, &id, &carried);
+    carry_prepaint_rows(window, cx, &id, &carried);
 
     let mut extra = Vec::with_capacity(to_prepaint.len());
     let mut unplaced = Vec::new();
     for (row, top) in to_prepaint {
+        let (_, height) = tops[&row];
+        let hidden = top + height <= viewport.top() || top >= viewport.bottom();
+        if hidden && prepaint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET {
+            unplaced.push(row);
+            continue;
+        }
         let mut element = match rendered.remove(&row) {
             Some(element) => element,
             None => {
@@ -2651,8 +2723,7 @@ pub(crate) fn end_list(
                     window,
                     cx,
                 );
-                let (_, height) = tops[&row];
-                let hidden = top + height <= viewport.top() || top >= viewport.bottom();
+                newly_measured.push((row, size));
                 if hidden && (size.height.0 - height.0).abs() * scale_factor >= 0.01 {
                     // The list's size for the row is out of date (it was
                     // measured at another scale, say), and the list corrects
@@ -2666,9 +2737,11 @@ pub(crate) fn end_list(
         };
         let origin = point(anchor_origin.x, top);
         let began = begin_row(window, list, row);
+        let step = trace::step(window);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             element.prepaint_at(origin, window, cx);
         });
+        trace::prepainted(window, row, step);
         if began {
             end_row(window, list);
         }
@@ -2680,12 +2753,14 @@ pub(crate) fn end_list(
     }
     window.fast_layers.painting = None;
     finish_prepaint(window, cx, &id);
-    if let Some(frame) = frame_mut(window, &id) {
+    let retained = frame_mut(window, &id).map(|frame| {
         frame.extra = extra;
         for row in unplaced {
             frame.slots.remove(&row);
         }
-    }
+        frame.retain.clone()
+    });
+    (newly_measured, retained)
 }
 
 /// Whether each row of `rows` that a `list` keeps, those of `kept` in
@@ -2798,13 +2873,34 @@ pub(crate) fn end_paint_list(window: &mut Window, cx: &mut App, state: &crate::L
     let Some(frame) = frame_mut(window, &id) else {
         return;
     };
+    let visible = frame.visible.clone();
     let extra = mem::take(&mut frame.extra);
+    let paint_t0 = std::time::Instant::now();
+    let mut skipped = Vec::new();
     for (row, mut element) in extra {
+        if !visible.contains(&row) && paint_t0.elapsed() >= OVERSCAN_PREPAINT_BUDGET {
+            skipped.push(row);
+            continue;
+        }
         paint_row(window, cx, Some(row), |window, cx| {
-            element.paint(window, cx)
+            let step = trace::step(window);
+            element.paint(window, cx);
+            trace::painted(window, row, step);
         });
     }
+    if !skipped.is_empty()
+        && let Some(frame) = frame_mut(window, &id)
+    {
+        for row in skipped {
+            frame.slots.remove(&row);
+        }
+    }
     end_paint_rows(window, cx, Some(&id));
+    if trace::is_enabled() {
+        let layer = window.fast_layers.layers.get(&id);
+        let layer = layer.filter(|layer| layer.record.is_some());
+        trace::note_held(layer.map(|layer| layer.rows.rows.keys().copied().collect()));
+    }
 }
 
 /// Starts painting the rows of the list `id` as its prepaint decided, and
@@ -2997,6 +3093,28 @@ fn note_suspect(row: &mut Row, ix: usize, rerendered: bool, frame: &RowsFrame) {
     }
 }
 
+/// Takes from `painted`, the image animations of all the rows a frame painted,
+/// those the operations of one row draw, which then index what is returned.
+fn take_row_animations(
+    painted: &[ImageAnimation],
+    operations: &mut [PaintOperation],
+) -> Vec<ImageAnimation> {
+    let mut animations = Vec::new();
+    if painted.is_empty() {
+        return animations;
+    }
+    for operation in operations {
+        if let PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) = operation
+            && let Some(index) = image_animation_index(sprite.pad)
+            && let Some(animation) = painted.get(index)
+        {
+            sprite.pad = IMAGE_ANIM_PAD_FLAG | (animations.len() as u32);
+            animations.push(animation.clone());
+        }
+    }
+    animations
+}
+
 fn swap_scenes(window: &mut Window) {
     let painting = window.fast_layers.painting.as_mut().unwrap();
     mem::swap(&mut window.next_frame.scene, &mut painting.scene);
@@ -3038,7 +3156,10 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
     } else {
         0
     };
-    window.fast_layers.painting = None;
+    let painted_animations = match window.fast_layers.painting.take() {
+        Some(painting) => painting.scene.image_animations,
+        None => Vec::new(),
+    };
     if frame.slots.is_empty() {
         match frame.mode {
             Mode::Extend => {
@@ -3157,6 +3278,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 PaintOperation::FastRoundedClip(clip) => *clip = clip.translated(to_content),
             }
         }
+        let animations = take_row_animations(&painted_animations, &mut row_operations);
         let reach = if row_operations
             .iter()
             .any(|op| matches!(op, PaintOperation::Primitive(Primitive::Path(_))))
@@ -3241,6 +3363,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 part: LayerPart::Row {
                     bounds: reach,
                     operations: Rc::new(row_operations),
+                    animations,
                 },
                 translation,
                 hitboxes,

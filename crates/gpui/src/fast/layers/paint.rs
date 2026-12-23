@@ -32,7 +32,7 @@ use crate::{
         },
     },
     point,
-    scene::{PaintOperation, Primitive},
+    scene::{ImageAnimation, PaintOperation, Primitive},
     size as size2,
 };
 use gpui_util::collections::FxHashMap;
@@ -216,7 +216,7 @@ fn begin_scrolling_children(
                 viewport,
                 scroll_offset,
             });
-            crate::fast::layers::reuse::carry_prepaint(window, id, viewport, scroll_offset);
+            crate::fast::layers::reuse::carry_prepaint(window, cx, id, viewport, scroll_offset);
         }
         Decision::Repaint => {
             let content_origin = if child_min.x == Pixels::MAX {
@@ -469,7 +469,7 @@ pub(crate) fn composite_at(
             // content is drawn into the frame, and painted afresh next time.
             let record = layer.record.take().expect("checked above");
             crate::fast::layers::policy::defer_unbaked(window, id);
-            draw_into_frame(window, record.content.operations(), translation);
+            draw_parts_into_frame(window, record.content.drawn_parts(), translation);
             let viewports = viewports(window);
             insert_overlay(
                 &mut window.next_frame.scene,
@@ -508,7 +508,7 @@ pub(crate) fn insert_layer(
             origin: viewport.origin - translation,
             size: viewport.size,
         };
-        draw_into_frame(window, content.operations_over(in_content), translation);
+        draw_parts_into_frame(window, content.drawn_parts_over(in_content), translation);
         let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
         stats.layer_frames_composited += 1;
         policy::note_work(window, id, 0.);
@@ -516,7 +516,7 @@ pub(crate) fn insert_layer(
     }
     if record.has_paths {
         let content = record.content.clone();
-        draw_into_frame(window, content.operations(), translation);
+        draw_parts_into_frame(window, content.drawn_parts(), translation);
         return;
     }
     let viewports = viewports(window);
@@ -794,12 +794,14 @@ pub(crate) fn replay_layers(scene: &mut Scene, range: Range<usize>, previous: &S
     }
 }
 
-/// Draws the primitives of `content`, moved by `delta` into window space,
+/// Draws the paint operations of `parts`, moved by `delta` into window space,
 /// straight into the frame, clipped to the viewport, the current content
-/// mask: what painting the content into the frame would have drawn.
-pub(crate) fn draw_into_frame<'a>(
+/// mask: what painting them into the frame would have drawn. Each part comes
+/// with the image animations its animated images index; those visible keep
+/// playing.
+pub(crate) fn draw_parts_into_frame<'a>(
     window: &mut Window,
-    operations: impl IntoIterator<Item = &'a PaintOperation>,
+    parts: impl IntoIterator<Item = (&'a [PaintOperation], &'a [ImageAnimation])>,
     delta: Point<ScaledPixels>,
 ) {
     let viewports = viewports(window);
@@ -807,37 +809,67 @@ pub(crate) fn draw_into_frame<'a>(
     let scene = &mut window.next_frame.scene;
     // A split quad's pieces are inserted together, as they were painted.
     let mut quads = crate::fast::scene::QuadRun::default();
-    let mut operations = operations.into_iter().peekable();
-    while let Some(operation) = operations.next() {
-        if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
-            let mut quad = *quad;
-            quad.bounds.origin = quad.bounds.origin + delta;
-            quad.content_mask.bounds.origin = quad.content_mask.bounds.origin + delta;
-            quad.content_mask.bounds = quad.content_mask.bounds.intersect(&viewport);
-            quads.push(scene, quad);
-            continue;
-        }
-        quads.flush(scene);
-        match operation {
-            PaintOperation::Primitive(primitive) => {
-                if !scene.insert_text_run(primitive, &mut operations, delta, viewport) {
-                    insert_clipped(scene, primitive, delta, &viewports);
+    for (operations, animations) in parts {
+        let mut operations = operations.iter().peekable();
+        while let Some(operation) = operations.next() {
+            if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
+                let mut quad = *quad;
+                quad.bounds.origin = quad.bounds.origin + delta;
+                quad.content_mask.bounds.origin = quad.content_mask.bounds.origin + delta;
+                quad.content_mask.bounds = quad.content_mask.bounds.intersect(&viewport);
+                quads.push(scene, quad);
+                continue;
+            }
+            quads.flush(scene);
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    if let Primitive::PolychromeSprite(sprite) = primitive
+                        && let Some(index) = crate::scene::image_animation_index(sprite.pad)
+                    {
+                        insert_image(scene, *sprite, animations.get(index), delta, viewport);
+                    } else if !scene.insert_text_run(primitive, &mut operations, delta, viewport) {
+                        insert_clipped(scene, primitive, delta, &viewports);
+                    }
                 }
-            }
-            PaintOperation::StartLayer(bounds) => {
-                let bounds = Bounds {
-                    origin: bounds.origin + delta,
-                    size: bounds.size,
-                };
-                scene.push_layer(bounds.intersect(&viewport));
-            }
-            PaintOperation::EndLayer => scene.pop_layer(),
-            PaintOperation::FastRoundedClip(clip) => {
-                crate::fast::rounded_clip::record(scene, clip.translated(delta))
+                PaintOperation::StartLayer(bounds) => {
+                    let bounds = Bounds {
+                        origin: bounds.origin + delta,
+                        size: bounds.size,
+                    };
+                    scene.push_layer(bounds.intersect(&viewport));
+                }
+                PaintOperation::EndLayer => scene.pop_layer(),
+                PaintOperation::FastRoundedClip(clip) => {
+                    crate::fast::rounded_clip::record(scene, clip.translated(delta))
+                }
             }
         }
     }
     quads.flush(scene);
+}
+
+/// Inserts `sprite`, an animated image, moved by `delta` and clipped to
+/// `viewport`; it only keeps playing `animation` where any of it shows.
+fn insert_image(
+    scene: &mut Scene,
+    mut sprite: PolychromeSprite,
+    animation: Option<&ImageAnimation>,
+    delta: Point<ScaledPixels>,
+    viewport: Bounds<ScaledPixels>,
+) {
+    sprite.bounds.origin = sprite.bounds.origin + delta;
+    sprite.content_mask.bounds.origin = sprite.content_mask.bounds.origin + delta;
+    sprite.content_mask.bounds = sprite.content_mask.bounds.intersect(&viewport);
+    let clipped = sprite.bounds.intersect(&sprite.content_mask.bounds);
+    if clipped.size.width > ScaledPixels(0.0)
+        && clipped.size.height > ScaledPixels(0.0)
+        && let Some(animation) = animation
+    {
+        scene.insert_animated_image(sprite, animation.clone());
+    } else {
+        sprite.pad = 0;
+        scene.insert_primitive(sprite);
+    }
 }
 
 /// Every tile of `hashes`, sorted.
@@ -892,10 +924,11 @@ fn repaint(
         size: region.size,
     };
     let (content, overlay) = crate::fast::layers::overlay::lift(content);
-    let has_paths = content
-        .paint_operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
+    let has_paths = !content.image_animations.is_empty()
+        || content
+            .paint_operations
+            .iter()
+            .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
     let mut visible = painting.viewport.scale(scale_factor);
     visible.origin += to_content;
     let mut rendered_work = 0;
@@ -1056,7 +1089,17 @@ pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Sce
     for operation in &scene.paint_operations {
         match operation {
             PaintOperation::Primitive(primitive) => {
-                translated.insert_primitive(translate_primitive(primitive, delta))
+                let moved = translate_primitive(primitive, delta);
+                if let Primitive::PolychromeSprite(sprite) = moved
+                    && (sprite.pad & crate::scene::IMAGE_ANIM_PAD_FLAG) != 0
+                    && let Some(anim) = scene
+                        .image_animations
+                        .get((sprite.pad & !crate::scene::IMAGE_ANIM_PAD_FLAG) as usize)
+                {
+                    translated.insert_animated_image(sprite, anim.clone());
+                } else {
+                    translated.insert_primitive(moved);
+                }
             }
             PaintOperation::StartLayer(bounds) => translated.push_layer(Bounds {
                 origin: bounds.origin + delta,

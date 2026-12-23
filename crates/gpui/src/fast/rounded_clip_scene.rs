@@ -31,6 +31,10 @@ pub(crate) fn compile(scene: &mut Scene) {
     scene.native_views.sort_by_key(|view| view.order);
     scene.keep_first_painted_native_views();
     let operations = mem::take(&mut scene.paint_operations);
+    let mut orig_image_animations = mem::take(&mut scene.image_animations);
+    for anim in &mut orig_image_animations {
+        anim.sprite_index = usize::MAX;
+    }
     let layers: Vec<LayerFrame> = scene
         .layers
         .frames
@@ -49,7 +53,14 @@ pub(crate) fn compile(scene: &mut Scene) {
     };
     let mut opened = 0;
     let mut slots = Vec::new();
-    let mut stack = vec![new_scene(trees.take(None))];
+    // The root's primitives and replayed operations go into storage kept
+    // from earlier frames.
+    let mut root = Scene::default();
+    root.layers.frames.clone_from(&layers);
+    root.primitive_bounds = trees.take(None);
+    root.paint_operations = mem::take(&mut scene.fast_rounded_clip.replayed);
+    reuse_primitive_storage(&mut root, scene);
+    let mut stack = vec![root];
     let mut shapes = Vec::new();
     let mut redundant = Vec::new();
     // What popups painted goes in their bands again (see
@@ -125,10 +136,19 @@ pub(crate) fn compile(scene: &mut Scene) {
                     stack.last_mut().unwrap().insert_primitive(*view);
                 }
             }
-            PaintOperation::Primitive(primitive) => stack
-                .last_mut()
-                .unwrap()
-                .insert_primitive(primitive.clone()),
+            PaintOperation::Primitive(primitive) => {
+                let in_clip = stack.len() > 1;
+                let target = stack.last_mut().unwrap();
+                if in_clip
+                    && let crate::Primitive::PolychromeSprite(sprite) = primitive
+                    && let Some(anim_ix) = crate::scene::image_animation_index(sprite.pad)
+                    && let Some(anim) = orig_image_animations.get(anim_ix)
+                {
+                    target.insert_animated_image(*sprite, anim.clone());
+                } else {
+                    target.insert_primitive(primitive.clone());
+                }
+            }
             PaintOperation::StartLayer(bounds) => stack.last_mut().unwrap().push_layer(*bounds),
             PaintOperation::EndLayer => stack.last_mut().unwrap().pop_layer(),
         }
@@ -138,7 +158,11 @@ pub(crate) fn compile(scene: &mut Scene) {
         "balanced rounded clips"
     );
     let mut compiled = stack.pop().unwrap();
-    compiled.paint_operations = operations;
+    // The scene keeps the operations it was painted with; the replayed ones
+    // are only kept for their storage.
+    let mut replayed = mem::replace(&mut compiled.paint_operations, operations);
+    replayed.clear();
+    compiled.image_animations = orig_image_animations;
     compiled.fast_popups = popups;
     compiled.fast_rounded_clip = mem::take(&mut scene.fast_rounded_clip);
     // The scene keeps the tree it was painted with, for the next paint.
@@ -148,6 +172,7 @@ pub(crate) fn compile(scene: &mut Scene) {
     );
     trees.put(None, root);
     compiled.fast_rounded_clip.trees = trees;
+    compiled.fast_rounded_clip.replayed = replayed;
     if scene.native_views.len() != compiled.native_views.len() {
         let mut direct = mem::replace(
             &mut compiled.native_views,
@@ -172,6 +197,29 @@ pub(crate) fn compile(scene: &mut Scene) {
     compiled.fast_rounded_clip.compiled = true;
     compiled.sort_scratch = mem::take(&mut scene.sort_scratch);
     *scene = compiled;
+}
+
+/// Give `root` the primitive vectors of `scene`, emptied. The window clears
+/// a scene and paints it again every other frame, so its vectors already
+/// have the capacity the compiled scene grows to; building into fresh ones
+/// would reallocate them from empty each frame, and drop the old ones.
+fn reuse_primitive_storage(root: &mut Scene, scene: &mut Scene) {
+    macro_rules! reuse {
+        ($($field:ident),*) => {$(
+            mem::swap(&mut root.$field, &mut scene.$field);
+            root.$field.clear();
+        )*};
+    }
+    reuse!(
+        shadows,
+        quads,
+        paths,
+        underlines,
+        monochrome_sprites,
+        subpixel_sprites,
+        polychrome_sprites,
+        surfaces
+    );
 }
 
 /// The bounds trees of the scenes `compile` builds: the root scene's, and

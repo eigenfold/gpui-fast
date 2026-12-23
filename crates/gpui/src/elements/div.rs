@@ -1920,7 +1920,7 @@ pub struct Div {
     // and `Interactivity` is over a kilobyte.
     interactivity: InteractivityBox,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
-    prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
+    prepaint_listener: Option<Rc<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
     prepaint_order_fn: Option<Box<dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>>,
 }
@@ -1932,7 +1932,7 @@ impl Div {
         mut self,
         listener: impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.prepaint_listener = Some(Box::new(listener));
+        self.prepaint_listener = Some(Rc::new(listener));
         self
     }
 
@@ -2172,7 +2172,12 @@ impl Element for Div {
                     crate::fast::layers::paint::end_children(window, cx, global_id, fast_layer);
 
                     if let Some(listener) = self.prepaint_listener.as_ref() {
-                        crate::fast::layers::invalidate::note_uncarried(window);
+                        if window.fast_layers.painting.is_some() {
+                            window.next_frame.prepaint_listeners.push((
+                                Rc::clone(listener),
+                                children_bounds.clone(),
+                            ));
+                        }
                         listener(children_bounds, window, cx);
                     }
                 });
@@ -2466,7 +2471,7 @@ impl Interactivity {
                 if let Some(global_id) = global_id {
                     let node_id = global_id.accesskit_node_id();
                     window.a11y.set_focusable(node_id, focus_handle.id);
-                    if focus_handle.is_focused(window) {
+                    if crate::fast::focus::is_focused_untracked(focus_handle.id, window) {
                         window.a11y.set_focus(node_id);
                     }
                 } else if focus_handle.is_focused(window) {
@@ -2928,11 +2933,13 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let is_focused = self
-            .tracked_focus_handle
-            .as_ref()
-            .map(|handle| handle.is_focused(window))
-            .unwrap_or(false);
+        let is_focused = crate::fast::focus::tracked_focus_for_listeners(
+            self.tracked_focus_handle.as_ref(),
+            !self.click_listeners.is_empty()
+                || !self.aux_click_listeners.is_empty()
+                || self.drag_listener.is_some(),
+            window,
+        );
 
         // If this element can be focused, register a mouse down listener
         // that will automatically transfer focus when hitting the element.

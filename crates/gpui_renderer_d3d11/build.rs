@@ -33,6 +33,7 @@ fn shader_object_name(module: &str, file_suffix: &str) -> String {
 /// containing the `.cso` files from gpui_renderer_d3d11's `OUT_DIR` in a Windows build with
 /// the same HLSL sources.
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(gpui_runtime_shaders)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/shaders.hlsl");
     println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
@@ -53,16 +54,53 @@ fn main() {
         shader_compilation::compile_shaders(&out_dir, debug_assertions);
 
         #[cfg(not(windows))]
-        if debug_assertions {
-            write_placeholder_shaders(&out_dir);
-        } else {
-            panic!(
-                "Release builds for Windows compile shaders with fxc.exe, which only runs on Windows. \
-                 Set GPUI_SHADERS_DIR to a directory containing the .cso files from gpui_renderer_d3d11's \
-                 OUT_DIR in a Windows build."
-            );
+        {
+            let _ = debug_assertions;
+            if !stage_prebuilt(&out_dir) {
+                println!("cargo:rustc-cfg=gpui_runtime_shaders");
+                write_placeholder_shaders(&out_dir);
+            }
         }
     }
+}
+
+/// marklore-rust-gpui patch: copies precompiled `.cso` bytecode from
+/// `src/fast/dxbc` (made by `prebuild-shaders.ps1` from `source.hlsl`) into
+/// `OUT_DIR` when `source.hlsl` equals the generated shader source. Returns
+/// `false` with a build warning when stale or missing, falling back to
+/// run-time compilation (`gpui_runtime_shaders`).
+#[cfg(not(windows))]
+fn stage_prebuilt(out_dir: &Path) -> bool {
+    let dir = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/fast/dxbc");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let generated = crate::fast_rounded_clip_shader::generated_path(out_dir);
+    let stale = |why: &str| {
+        println!(
+            "cargo:warning=prebuilt shaders not used ({why}): every launch compiles them; \
+             run prebuild-shaders.ps1 on {} on Windows",
+            generated.display()
+        );
+        false
+    };
+    let read = |p: &Path| fs::read_to_string(p).map(|s| s.replace("\r\n", "\n")).ok();
+    match (read(&dir.join("source.hlsl")), read(&generated)) {
+        (Some(kept), Some(now)) if kept == now => {}
+        _ => return stale("src/fast/dxbc/source.hlsl differs from the generated source"),
+    }
+    for module in SHADER_MODULES {
+        for (_, file_suffix) in SHADER_STAGES {
+            let name = shader_object_name(module, file_suffix);
+            let file = dir.join(&name);
+            let Ok(bytes) = fs::read(&file) else {
+                return stale(&format!("{} is missing", file.display()));
+            };
+            if !bytes.starts_with(b"DXBC") {
+                return stale(&format!("{} is not DXBC bytecode", file.display()));
+            }
+            fs::write(out_dir.join(&name), bytes).unwrap();
+        }
+    }
+    true
 }
 
 fn copy_precompiled_shaders(shaders_dir: &Path, out_dir: &Path) {

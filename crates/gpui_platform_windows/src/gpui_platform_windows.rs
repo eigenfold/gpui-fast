@@ -34,7 +34,11 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
-pub use platform::WindowsPlatform;
+pub use platform::{SaveOverwriteInfo, WindowsPlatform, take_save_dialog_overwrite};
+#[cfg(feature = "d3d11")]
+pub use gpui_renderer_d3d11::present_stats;
+#[cfg(feature = "d3d11")]
+pub use gpui_renderer_d3d11::window_theme;
 
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.
 #[cfg(all(feature = "d3d11", feature = "headless-renderer"))]

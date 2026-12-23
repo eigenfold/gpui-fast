@@ -131,7 +131,8 @@ pub use fast::composition::{
     WindowComposition, WindowCompositionSurface,
 };
 pub use fast::dynamic_textures::{
-    DynamicTexture, DynamicTextureId, DynamicTexturePlatform, set_dynamic_texture_platform,
+    DynamicTexture, DynamicTextureId, DynamicTexturePlatform, has_image_anim_pad_flag,
+    next_dynamic_texture_version, set_dynamic_texture_platform,
 };
 pub use fast::layers::scene::{
     LAYER_TILE_TEXTURE_BASE, LayerContent, LayerFrame, LayerKey, SceneLayers, TileCoord,
@@ -139,6 +140,13 @@ pub use fast::layers::scene::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use fast::stats::LayoutStats;
+/// marklore: scroll-layer decisions so far (without layer, painted, composited).
+pub use fast::layers::policy::decision_counts as scroll_layer_decisions;
+pub use fast::layers::policy::bypass_reasons as scroll_layer_bypass_reasons;
+/// marklore: what each frame of a scrolled `list` and each row it rendered cost.
+pub use fast::layers::trace as scroll_trace;
+/// marklore: thread-safe pre-shaper warming `RecentShapes` off the UI thread.
+pub use fast::text::BackgroundTextShaper;
 pub use geometry::*;
 pub use gestures::*;
 pub use global::*;

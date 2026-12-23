@@ -50,6 +50,9 @@ impl From<&FontRenderingParams> for gpui_renderer_d3d11::FontRenderingParams {
     }
 }
 
+/// Text contrast used for all glyphs (Marklore; DirectWrite's enhanced contrast).
+const TEXT_CONTRAST: f32 = 2.2;
+
 /// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
 pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
     static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
@@ -57,11 +60,23 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
         let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
         let params: IDWriteRenderingParams1 =
             factory.CreateRenderingParams().unwrap().cast().unwrap();
+        // Marklore: a fixed, stronger text contrast (2.2) instead of the
+        // system's, which leaves smooth glyphs thin (owner's choice from
+        // side-by-side renders, 2026-12-01). MARKLORE_DW_CONTRAST /
+        // MARKLORE_DW_GAMMA override it for comparisons ("system" for
+        // the system's own contrast).
+        let raw = |name: &str| std::env::var(name).ok();
+        let num = |name: &str| raw(name).and_then(|v| v.parse::<f32>().ok());
+        let system = raw("MARKLORE_DW_CONTRAST").as_deref() == Some("system");
+        let contrast = num("MARKLORE_DW_CONTRAST").or((!system).then_some(TEXT_CONTRAST));
         FontRenderingParams {
-            gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
-            grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
+            gamma_ratios: gpui::get_gamma_correction_ratios(
+                num("MARKLORE_DW_GAMMA").unwrap_or_else(|| params.GetGamma()),
+            ),
+            grayscale_enhanced_contrast: contrast
+                .unwrap_or_else(|| params.GetGrayscaleEnhancedContrast()),
             #[cfg(feature = "d3d11")]
-            subpixel_enhanced_contrast: params.GetEnhancedContrast(),
+            subpixel_enhanced_contrast: contrast.unwrap_or_else(|| params.GetEnhancedContrast()),
             #[cfg(feature = "d3d11")]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
@@ -79,12 +94,12 @@ pub(crate) struct FontInfo {
 }
 
 pub(crate) struct DirectWriteTextSystem {
-    components: DirectWriteComponents,
-    state: RwLock<DirectWriteState>,
+    pub(crate) components: DirectWriteComponents,
+    pub(crate) state: RwLock<DirectWriteState>,
 }
 
 pub(crate) struct DirectWriteComponents {
-    locale: HSTRING,
+    pub(crate) locale: HSTRING,
     pub(crate) factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
     builder: IDWriteFontSetBuilder1,
@@ -106,15 +121,12 @@ impl Drop for DirectWriteComponents {
 pub(crate) struct DirectWriteState {
     pub(crate) system_font_collection: IDWriteFontCollection1,
     pub(crate) custom_font_collection: IDWriteFontCollection1,
-    fonts: Vec<FontInfo>,
+    pub(crate) fonts: Vec<FontInfo>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
-    layout_line_scratch: Vec<u16>,
-    glyph_utf16_starts_scratch: Vec<usize>,
-    run_order_scratch: Vec<(f32, usize)>,
-    index_converter: StringIndexConverter,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+    pub(crate) fast_format_cache: crate::fast::text_format_cache::TextFormatCache,
 }
 
 impl DirectWriteTextSystem {
@@ -166,11 +178,8 @@ impl DirectWriteTextSystem {
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
-                layout_line_scratch: Vec::new(),
-                glyph_utf16_starts_scratch: Vec::new(),
-                run_order_scratch: Vec::new(),
-                index_converter: StringIndexConverter::default(),
                 missing_glyph_sink: None,
+                fast_format_cache: crate::fast::text_format_cache::TextFormatCache::new(),
             }),
         })
     }
@@ -179,6 +188,10 @@ impl DirectWriteTextSystem {
 impl PlatformTextSystem for DirectWriteTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.state.write().add_fonts(&self.components, fonts)
+    }
+
+    fn add_font_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        self.state.write().add_font_files(&self.components, paths)
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -229,21 +242,21 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             .rasterize_glyph(&self.components, params, raster_bounds)
     }
 
+    fn rasterize_glyph_with_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> anyhow::Result<(Bounds<DevicePixels>, Option<Vec<u8>>)> {
+        self.state
+            .read()
+            .rasterize_glyph_with_bounds(&self.components, params)
+    }
+
     fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
         self.state.write().missing_glyph_sink = sink;
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        let mut state = self.state.write();
-        let layout = state
-            .layout_line(&self.components, text, font_size, runs)
-            .log_err()
-            .unwrap_or(LineLayout {
-                font_size,
-                ..Default::default()
-            });
-        state.report_missing_glyphs(text, runs, &layout);
-        layout
+        crate::fast::text_format_cache::layout_line(self, text, font_size, runs)
     }
 
     fn recommended_rendering_mode(
@@ -257,12 +270,37 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             TextRenderingMode::Grayscale
         }
     }
+
+    fn recommended_rendering_mode_for_scale(
+        &self,
+        _font_id: FontId,
+        _font_size: Pixels,
+        scale_factor: f32,
+    ) -> TextRenderingMode {
+        if scale_factor >= 2.0 {
+            TextRenderingMode::Grayscale
+        } else if self.components.system_subpixel_rendering {
+            TextRenderingMode::Subpixel
+        } else {
+            TextRenderingMode::Grayscale
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn mem_stats(&self) -> PlatformTextMemStats {
+        let state = self.state.read();
+        PlatformTextMemStats {
+            loaded_faces: state.fonts.len(),
+            text_formats: state.fast_format_cache.formats.len(),
+            font_to_id: state.font_to_font_id.len(),
+        }
+    }
 }
 
 impl DirectWriteState {
     /// Reports the graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite
     /// shapes once no font in the fallback chain covers a character.
-    fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
+    pub(crate) fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
         let Some(sink) = &self.missing_glyph_sink else {
             return;
         };
@@ -330,6 +368,7 @@ impl DirectWriteState {
             .is_some();
             if font_collection_updated && let Some(collection) = collection {
                 self.system_font_collection = collection;
+                crate::fast::text_format_cache::clear(&mut self.fast_format_cache);
             }
             font_id = select_font(self, font);
         };
@@ -372,6 +411,29 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        self.font_to_font_id.clear();
+        crate::fast::text_format_cache::clear(&mut self.fast_format_cache);
+
+        Ok(())
+    }
+
+    fn add_font_files(
+        &mut self,
+        components: &DirectWriteComponents,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Result<()> {
+        for path in paths {
+            let hpath = HSTRING::from(path.as_os_str());
+            unsafe {
+                let font_file = components.factory.CreateFontFileReference(&hpath, None)?;
+                components.builder.AddFontFile(&font_file)?;
+            }
+        }
+        let set = unsafe { components.builder.CreateFontSet()? };
+        let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
+        self.custom_font_collection = collection;
+        self.font_to_font_id.clear();
+        crate::fast::text_format_cache::clear(&mut self.fast_format_cache);
 
         Ok(())
     }
@@ -537,25 +599,31 @@ impl DirectWriteState {
         None
     }
 
-    fn layout_line(
-        &mut self,
+    pub(crate) fn shape_line(
+        fast_shaper: &mut crate::fast::text_format_cache::Shaper<'_>,
         components: &DirectWriteComponents,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
-    ) -> Result<LineLayout> {
+        fast_scratch: &mut crate::fast::text_format_cache::Scratch,
+    ) -> Result<LineLayout, crate::fast::text_format_cache::ShapeError> {
         let tab_interval = if let Some(first_run) = font_runs.first() {
             let key = (first_run.font_id, font_size);
-            let interval = match self.tab_intervals.get(&key).copied() {
+            let intervals = &fast_shaper.tab_intervals;
+            let interval = match intervals.get(&key).copied() {
                 Some(interval) => interval,
                 None => {
-                    let space = self
-                        .glyph_for_char(first_run.font_id, ' ')
+                    let crate::fast::text_format_cache::Shaper::Write(fast_state) = fast_shaper else {
+                        return Err(crate::fast::text_format_cache::ShapeError::NeedsWrite);
+                    };
+                    let font_id = first_run.font_id;
+                    let space = Self::glyph_for_char(fast_state, font_id, ' ')
                         .context("failed to find the initial font's space glyph")?;
-                    let advance = self.get_advance(first_run.font_id, space)?.width;
-                    let units_per_em = self.font_metrics(first_run.font_id).units_per_em;
+                    let advance = Self::get_advance(fast_state, font_id, space)?.width;
+                    let units_per_em = Self::font_metrics(fast_state, font_id).units_per_em;
                     let interval = font_size * (4.0 * advance / units_per_em as f32);
-                    self.tab_intervals.insert(key, interval);
+                    let intervals = &mut fast_state.tab_intervals;
+                    intervals.insert(key, interval);
                     interval
                 }
             };
@@ -564,12 +632,14 @@ impl DirectWriteState {
             None
         };
         if !text.contains(is_line_separator) {
-            return self.layout_line_without_separators(
+            return Self::layout_line_without_separators(
+                fast_shaper,
                 components,
                 text,
                 font_size,
                 font_runs,
                 tab_interval,
+                fast_scratch,
             );
         }
 
@@ -606,12 +676,14 @@ impl DirectWriteState {
                 }
             }
 
-            let segment_layout = self.layout_line_without_separators(
+            let segment_layout = Self::layout_line_without_separators(
+                fast_shaper,
                 components,
                 segment,
                 font_size,
                 &segment_runs,
                 tab_interval,
+                fast_scratch,
             )?;
             for mut run in segment_layout.runs {
                 run.glyphs.translate(text_offset, layout.width);
@@ -632,13 +704,14 @@ impl DirectWriteState {
     }
 
     fn layout_line_without_separators(
-        &mut self,
+        fast_shaper: &mut crate::fast::text_format_cache::Shaper<'_>,
         components: &DirectWriteComponents,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
         tab_interval: Option<Pixels>,
-    ) -> Result<LineLayout> {
+        fast_scratch: &mut crate::fast::text_format_cache::Scratch,
+    ) -> Result<LineLayout, crate::fast::text_format_cache::ShapeError> {
         if font_runs.is_empty() {
             return Ok(LineLayout {
                 font_size,
@@ -649,39 +722,22 @@ impl DirectWriteState {
         // and P3). Callers pass one paragraph at a time.
         let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
         unsafe {
-            self.layout_line_scratch.clear();
-            self.layout_line_scratch.extend(text.encode_utf16());
-            let text_wide = &*self.layout_line_scratch;
+            let text_wide = &mut fast_scratch.text;
+            text_wide.clear();
+            text_wide.extend(text.encode_utf16());
 
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
             let text_layout = {
                 let first_run = &font_runs[0];
-                let font_info = &self.fonts[first_run.font_id.0];
-                let collection = &font_info.font_collection;
-                let format: IDWriteTextFormat1 = components
-                    .factory
-                    .CreateTextFormat(
-                        &font_info.font_family_h,
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.as_f32(),
-                        &components.locale,
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
-                }
-                if let Some(tab_interval) = tab_interval {
-                    format.SetIncrementalTabStop(tab_interval.as_f32())?;
-                }
-                // DirectWrite lays every paragraph out left to right unless told otherwise.
-                if right_to_left {
-                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
-                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                }
+                let fast_format = crate::fast::text_format_cache::format(
+                    fast_shaper,
+                    components,
+                    first_run.font_id,
+                    font_size,
+                    tab_interval,
+                    right_to_left,
+                )?;
 
                 // A right-to-left paragraph starts at the layout's right edge, so an infinite
                 // width would put it at infinity. It doesn't wrap, so start with no width and set
@@ -689,10 +745,11 @@ impl DirectWriteState {
                 let max_width = if right_to_left { 0.0 } else { f32::INFINITY };
                 let layout = components.factory.CreateTextLayout(
                     text_wide,
-                    &format,
+                    fast_format,
                     max_width,
                     f32::INFINITY,
                 )?;
+                let font_info = &fast_shaper.fonts[first_run.font_id.0];
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
                 utf8_offset += first_run.len;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
@@ -714,7 +771,7 @@ impl DirectWriteState {
                 font_runs
                     .iter()
                     .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
-                        let metrics = self.font_metrics(run.font_id);
+                        let metrics = Self::font_metrics(fast_shaper, run.font_id);
                         let scale = font_size / metrics.units_per_em as f32;
                         (
                             ascent.max(scale * (metrics.ascent + metrics.line_gap)),
@@ -726,7 +783,7 @@ impl DirectWriteState {
                 if run.len == 0 {
                     continue;
                 }
-                let font_info = &self.fonts[run.font_id.0];
+                let font_info = &fast_shaper.fonts[run.font_id.0];
                 let current_text = &text[utf8_offset..(utf8_offset + run.len)];
                 utf8_offset += run.len;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
@@ -752,17 +809,20 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
+            force_emoji_presentation(&text_layout, text, &fast_shaper.system_font_collection)?;
+
             if right_to_left {
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 text_layout.GetMetrics(&mut metrics)?;
                 text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
             }
 
-            self.index_converter.reset(text);
-            self.run_order_scratch.clear();
+            crate::fast::text_format_cache::Scratch::reset(fast_scratch, text);
             let mut renderer_context = RendererContext {
-                text_system: self,
+                text_system: fast_shaper,
                 components,
+                fast_scratch,
+                fast_needs_write: false,
                 runs: Vec::new(),
                 runs_in_visual_order: true,
                 layout: &text_layout,
@@ -774,6 +834,9 @@ impl DirectWriteState {
                 0.0,
                 0.0,
             )?;
+            if renderer_context.fast_needs_write {
+                return Err(crate::fast::text_format_cache::ShapeError::NeedsWrite);
+            }
             let width = px(renderer_context.width);
             let runs = renderer_context.finish_runs();
 
@@ -847,27 +910,56 @@ impl DirectWriteState {
         &self,
         params: &RenderGlyphParams,
     ) -> Result<(DWRITE_RENDERING_MODE1, DWRITE_GRID_FIT_MODE)> {
-        let font = &self.fonts[params.font_id.0];
-        let mut rendering_mode = DWRITE_RENDERING_MODE1::default();
-        let mut grid_fit_mode = DWRITE_GRID_FIT_MODE::default();
-        unsafe {
-            font.font_face.GetRecommendedRenderingMode(
-                params.font_size.as_f32() * params.scale_factor,
-                96.0,
-                96.0,
-                None,
-                false,
-                DWRITE_OUTLINE_THRESHOLD_ANTIALIASED,
-                DWRITE_MEASURING_MODE_NATURAL,
-                None,
-                &mut rendering_mode,
-                &mut grid_fit_mode,
-            )?;
-        }
-        // We rasterize into bitmaps, which outline rendering can't produce.
-        let rendering_mode = match rendering_mode {
-            DWRITE_RENDERING_MODE1_OUTLINE => DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
-            mode => mode,
+        // Marklore: smooth, unhinted glyphs (natural symmetric, no grid fitting)
+        // instead of the recommended mode, which for CJK UI fonts at small
+        // sizes is a hinted GDI one (thin, grainy strokes). Chosen by the
+        // owner from side-by-side renders, 2026-12-01. MARKLORE_DW_MODE /
+        // MARKLORE_DW_GRID ("recommended", "on") bring the old choice back
+        // for comparisons. Only query DirectWrite for the recommended modes
+        // when an override actually requests them.
+        let (mode_env, grid_env) = dw_overrides();
+        let (rec_mode, rec_grid) =
+            if mode_env == Some("recommended") || grid_env == Some("recommended") {
+                let font = &self.fonts[params.font_id.0];
+                let mut rendering_mode = DWRITE_RENDERING_MODE1::default();
+                let mut grid_fit_mode = DWRITE_GRID_FIT_MODE::default();
+                unsafe {
+                    font.font_face.GetRecommendedRenderingMode(
+                        params.font_size.as_f32() * params.scale_factor,
+                        96.0,
+                        96.0,
+                        None,
+                        false,
+                        DWRITE_OUTLINE_THRESHOLD_ANTIALIASED,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                        None,
+                        &mut rendering_mode,
+                        &mut grid_fit_mode,
+                    )?;
+                }
+                // We rasterize into bitmaps, which outline rendering can't produce.
+                let rendering_mode = match rendering_mode {
+                    DWRITE_RENDERING_MODE1_OUTLINE => DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                    mode => mode,
+                };
+                (rendering_mode, grid_fit_mode)
+            } else {
+                (
+                    DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                    DWRITE_GRID_FIT_MODE_DISABLED,
+                )
+            };
+        let rendering_mode = match mode_env {
+            Some("recommended") => rec_mode,
+            Some("natural") => DWRITE_RENDERING_MODE1_NATURAL,
+            Some("gdi_natural") => DWRITE_RENDERING_MODE1_GDI_NATURAL,
+            Some("gdi_classic") => DWRITE_RENDERING_MODE1_GDI_CLASSIC,
+            _ => DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+        };
+        let grid_fit_mode = match grid_env {
+            Some("on") => DWRITE_GRID_FIT_MODE_ENABLED,
+            Some("recommended") => rec_grid,
+            _ => DWRITE_GRID_FIT_MODE_DISABLED,
         };
         Ok((rendering_mode, grid_fit_mode))
     }
@@ -1036,6 +1128,37 @@ impl DirectWriteState {
         Ok((glyph_bounds.size, bitmap_data))
     }
 
+    fn rasterize_glyph_with_bounds(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+    ) -> Result<(Bounds<DevicePixels>, Option<Vec<u8>>)> {
+        if params.is_emoji {
+            let bounds = self.raster_bounds(components, params)?;
+            if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
+                return Ok((bounds, None));
+            }
+            let (_, bytes) = self.rasterize_glyph(components, params, bounds)?;
+            return Ok((bounds, Some(bytes)));
+        }
+        let glyph_analysis = self.glyph_analysis(components, params)?;
+        let texture_type = if params.subpixel_rendering {
+            DWRITE_TEXTURE_CLEARTYPE_3x1
+        } else {
+            DWRITE_TEXTURE_ALIASED_1x1
+        };
+        let rect = unsafe { glyph_analysis.GetAlphaTextureBounds(texture_type)? };
+        let bounds = Bounds::from_corners(
+            point(rect.left.into(), rect.top.into()),
+            point(rect.right.into(), rect.bottom.into()),
+        );
+        if bounds.is_empty() {
+            return Ok((Bounds::default(), None));
+        }
+        let bytes = Self::rasterize_monochrome_from_analysis(&glyph_analysis, params, bounds)?;
+        Ok((bounds, Some(bytes)))
+    }
+
     fn rasterize_monochrome(
         &self,
         components: &DirectWriteComponents,
@@ -1043,6 +1166,14 @@ impl DirectWriteState {
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
         let glyph_analysis = self.glyph_analysis(components, params)?;
+        Self::rasterize_monochrome_from_analysis(&glyph_analysis, params, glyph_bounds)
+    }
+
+    fn rasterize_monochrome_from_analysis(
+        glyph_analysis: &IDWriteGlyphRunAnalysis,
+        params: &RenderGlyphParams,
+        glyph_bounds: Bounds<DevicePixels>,
+    ) -> Result<Vec<u8>> {
         if !params.subpixel_rendering {
             let mut bitmap_data =
                 vec![0u8; glyph_bounds.size.width.0 as usize * glyph_bounds.size.height.0 as usize];
@@ -1387,9 +1518,89 @@ impl TextRenderer {
     }
 }
 
+/// Rendering overrides for comparing text quality (MARKLORE_DW_MODE,
+/// MARKLORE_DW_GRID), read once.
+fn dw_overrides() -> (Option<&'static str>, Option<&'static str>) {
+    static VALUES: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+    let (mode, grid) = VALUES.get_or_init(|| {
+        (
+            std::env::var("MARKLORE_DW_MODE").ok(),
+            std::env::var("MARKLORE_DW_GRID").ok(),
+        )
+    });
+    (mode.as_deref(), grid.as_deref())
+}
+
+/// Marklore: DirectWrite keeps a cluster in the first font that has all its
+/// characters, so a keycap (`1`, U+FE0F, U+20E3) or a text-style symbol asked
+/// for as emoji (`©`, U+FE0F) stays in the text font: monochrome, and a keycap
+/// frame placed apart from its digit. Browsers give such clusters to the colour
+/// emoji font, and so does this.
+fn force_emoji_presentation(
+    layout: &IDWriteTextLayout,
+    text: &str,
+    system_fonts: &IDWriteFontCollection1,
+) -> Result<()> {
+    for range in emoji_presentation_ranges(text) {
+        unsafe {
+            layout.SetFontCollection(system_fonts, range)?;
+            layout.SetFontFamilyName(w!("Segoe UI Emoji"), range)?;
+        }
+    }
+    Ok(())
+}
+
+/// The UTF-16 ranges of the clusters that ask for emoji presentation: a
+/// character followed by U+FE0F or U+20E3, with its skin tone and tag
+/// modifiers and any characters joined to it by U+200D.
+fn emoji_presentation_ranges(text: &str) -> SmallVec<[DWRITE_TEXT_RANGE; 4]> {
+    let mut ranges = SmallVec::new();
+    if !text.contains(['\u{FE0F}', '\u{20E3}']) {
+        return ranges;
+    }
+    let mut chars: SmallVec<[(u32, char); 64]> = SmallVec::new();
+    let mut end = 0u32;
+    for c in text.chars() {
+        chars.push((end, c));
+        end += c.len_utf16() as u32;
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i + 1;
+        let mut emoji = false;
+        loop {
+            while let Some(&(_, c)) = chars.get(j) {
+                match c {
+                    '\u{FE0F}' | '\u{20E3}' => emoji = true,
+                    '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}' => {}
+                    _ => break,
+                }
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j].1 == '\u{200D}' {
+                j += 2;
+            } else {
+                break;
+            }
+        }
+        if emoji {
+            let start = chars[i].0;
+            let stop = chars.get(j).map_or(end, |&(at, _)| at);
+            ranges.push(DWRITE_TEXT_RANGE {
+                startPosition: start,
+                length: stop - start,
+            });
+        }
+        i = j;
+    }
+    ranges
+}
+
 struct RendererContext<'t, 'a, 'b> {
-    text_system: &'t mut DirectWriteState,
-    components: &'a DirectWriteComponents,
+    text_system: &'t mut crate::fast::text_format_cache::Shaper<'a>,
+    components: &'t DirectWriteComponents,
+    fast_scratch: &'t mut crate::fast::text_format_cache::Scratch,
+    fast_needs_write: bool,
     runs: Vec<ShapedRun>,
     runs_in_visual_order: bool,
     layout: &'b IDWriteTextLayout,
@@ -1398,7 +1609,7 @@ struct RendererContext<'t, 'a, 'b> {
 
 impl RendererContext<'_, '_, '_> {
     fn push_run(&mut self, left: f32, run: ShapedRun) {
-        let order = &mut self.text_system.run_order_scratch;
+        let order = &mut self.fast_scratch.run_order;
         if order
             .last()
             .is_some_and(|(previous_left, _)| previous_left.total_cmp(&left).is_gt())
@@ -1415,7 +1626,7 @@ impl RendererContext<'_, '_, '_> {
         }
 
         // A style boundary can split an RTL span into callbacks delivered rightmost first.
-        let order = &mut self.text_system.run_order_scratch;
+        let order = &mut self.fast_scratch.run_order;
         order.sort_unstable_by(|(left_a, source_a), (left_b, source_b)| {
             left_a
                 .total_cmp(left_b)
@@ -1512,32 +1723,24 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         };
 
         let font_face_key = font_face.cast::<IUnknown>().unwrap().as_raw().addr();
-        let font_id = context
-            .text_system
-            .font_info_cache
-            .get(&font_face_key)
-            .copied()
-            // in some circumstances, we might be getting served a FontFace that we did not create ourselves
-            // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
-            .map_or_else(
-                || {
-                    let font = font_face_to_font(font_face, &self.locale)
-                        .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
-                        None => context
-                            .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
-                    context
-                        .text_system
-                        .font_info_cache
-                        .insert(font_face_key, font_id);
-                    windows::core::Result::Ok(font_id)
-                },
-                Ok,
-            )?;
+        let font_id = if let Some(&id) = context.text_system.font_info_cache.get(&font_face_key) {
+            id
+        } else {
+            let crate::fast::text_format_cache::Shaper::Write(state) = context.text_system else {
+                context.fast_needs_write = true;
+                return Ok(());
+            };
+            let font = font_face_to_font(font_face, &self.locale)
+                .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
+            let font_id = match state.font_to_font_id.get(&font) {
+                Some(&font_id) => font_id,
+                None => state
+                    .select_and_cache_font(context.components, &font)
+                    .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
+            };
+            state.font_info_cache.insert(font_face_key, font_id);
+            font_id
+        };
 
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
@@ -1567,7 +1770,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     id: GlyphId(u32::from(space)),
                     position: point(px(metrics.left), px(0.0)),
                     index: context
-                        .text_system
+                        .fast_scratch
                         .index_converter
                         .utf8_ix_for_utf16_ix(position as usize),
                     is_emoji: false,
@@ -1612,7 +1815,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let glyph_utf16_starts = glyph_utf16_start_indices(
                 cluster_map,
                 glyph_count,
-                &mut context.text_system.glyph_utf16_starts_scratch,
+                &mut context.fast_scratch.glyph_utf16_starts,
             );
             // At odd bidi levels the glyphs extend leftwards from the baseline origin.
             let is_rtl = glyphrun.bidiLevel % 2 == 1;
@@ -1633,7 +1836,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     id,
                     position: point(px(x), px(-offset.ascenderOffset)),
                     index: context
-                        .text_system
+                        .fast_scratch
                         .index_converter
                         .utf8_ix_for_utf16_ix(utf16_idx),
                     is_emoji,
@@ -1733,14 +1936,14 @@ unsafe fn slice_from_nullable<'a, T>(
 /// Maps UTF-16 offsets to UTF-8 byte offsets in any order, since right-to-left
 /// glyph runs visit their clusters in descending text order.
 #[derive(Default)]
-struct StringIndexConverter {
+pub(crate) struct StringIndexConverter {
     /// Empty for ASCII text, where UTF-16 and UTF-8 offsets are equal.
     utf16_to_utf8: Vec<usize>,
     len: usize,
 }
 
 impl StringIndexConverter {
-    fn reset(&mut self, text: &str) {
+    pub(crate) fn reset(&mut self, text: &str) {
         self.len = text.len();
         self.utf16_to_utf8.clear();
         if text.is_ascii() {

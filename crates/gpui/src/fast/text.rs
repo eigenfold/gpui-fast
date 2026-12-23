@@ -4,14 +4,15 @@
 use crate::fast::layout::Adopted;
 use crate::fast::truncation::{self, Room};
 use crate::{
-    App, AvailableSpace, Bounds, DecorationRun, FontRun, FrameCache, Hsla, LayoutId, LineLayout,
-    LineLayoutCache, LineLayoutIndex, Pixels, PlatformTextSystem, SharedString, Size,
-    StrikethroughStyle, TextLayout, TextLayoutInner, TextOverflow, TextRun, TextStyle,
-    TruncateFrom, UnderlineStyle, WhiteSpace, Window, WindowTextSystem, WrappedLine,
+    App, AvailableSpace, Bounds, DecorationRun, DevicePixels, FontRun, FrameCache, Hsla, LayoutId,
+    LineLayout, LineLayoutCache, LineLayoutIndex, Pixels, PlatformTextSystem, Point,
+    RenderGlyphParams, SharedString, Size, StrikethroughStyle, TextLayout, TextLayoutInner,
+    TextOverflow, TextRenderingMode, TextRun, TextStyle, TruncateFrom, UnderlineStyle, WhiteSpace,
+    Window, WindowTextSystem, WrappedLine,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
-use gpui_util::collections::{FxHashMap, FxHasher};
+use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::{
@@ -19,6 +20,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     cmp,
+    collections::VecDeque,
     hash::{Hash, Hasher},
     mem,
     rc::Rc,
@@ -743,6 +745,9 @@ impl LineLayoutIndex {
 pub(crate) struct LineShaping {
     /// Lines shaped lately, answered without asking the platform again.
     recent: Mutex<RecentShapes>,
+    /// marklore: bounded background-rasterized glyph bitmaps awaiting first
+    /// GPU atlas upload; consumed on upload so steady-state RAM stays near 0.
+    preraster: Mutex<PrerasterCache>,
     /// Numbers put together from their glyphs rather than shaped by the
     /// platform.
     numbers: Mutex<crate::fast::number_shaping::NumberShaping>,
@@ -838,7 +843,7 @@ pub(crate) fn fonts_changed() {
 /// megabyte. Between one and two generations' worth of the most recently used
 /// lines are remembered: some two thousand short numbers, or a few hundred
 /// lines of prose.
-pub(crate) const RECENT_GLYPHS_PER_GENERATION: usize = 16 * 1024;
+pub(crate) const RECENT_GLYPHS_PER_GENERATION: usize = 32 * 1024;
 
 /// A line shaped lately: what it was shaped from, and what that gave.
 struct RecentShape {
@@ -878,6 +883,35 @@ impl RecentShapes {
         font_size.0.to_bits().hash(&mut hasher);
         runs.hash(&mut hasher);
         hasher.finish()
+    }
+
+    pub(crate) fn contains(
+        &mut self,
+        hash: u64,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+    ) -> bool {
+        let fonts_generation = FONTS_GENERATION.load(Ordering::Relaxed);
+        if fonts_generation != self.fonts_generation {
+            self.current.clear();
+            self.current_glyphs = 0;
+            self.old.clear();
+            self.fonts_generation = fonts_generation;
+            return false;
+        }
+        let matches = |shape: &RecentShape| {
+            &*shape.text == text
+                && shape.font_size.0.to_bits() == font_size.0.to_bits()
+                && shape.runs.as_slice() == runs
+        };
+        self.current
+            .get(&hash)
+            .is_some_and(|shapes| shapes.iter().any(matches))
+            || self
+                .old
+                .get(&hash)
+                .is_some_and(|shapes| shapes.iter().any(matches))
     }
 
     pub(crate) fn get(
@@ -953,6 +987,316 @@ impl RecentShapes {
             .sum::<usize>()
             .max(1);
         self.current.entry(hash).or_default().push(shape);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn mem_stats(&self) -> (usize, usize) {
+        let mut entries = 0usize;
+        let mut bytes = 0usize;
+        for map in [&self.current, &self.old] {
+            for shapes in map.values() {
+                for s in shapes {
+                    entries += 1;
+                    let glyphs: usize = s.layout.runs.iter().map(|r| r.glyphs.len()).sum();
+                    bytes += s.text.len()
+                        + s.runs.len() * mem::size_of::<FontRun>()
+                        + glyphs * mem::size_of::<crate::ShapedGlyph>()
+                        + s.layout.runs.len() * mem::size_of::<crate::ShapedRun>();
+                }
+            }
+        }
+        (entries, bytes)
+    }
+}
+
+/// marklore: hard caps for [`PrerasterCache`]: at most 3072 glyph bitmaps or
+/// 3 MiB of CPU bitmap bytes awaiting GPU atlas upload. Entries are removed
+/// on upload (`take`), so memory returns to ~0 once scrolled into view.
+const PRERASTER_MAX_ENTRIES: usize = 3072;
+const PRERASTER_MAX_BYTES: usize = 3 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct PrerasterCache {
+    entries: FxHashMap<RenderGlyphParams, (Bounds<DevicePixels>, Option<Vec<u8>>)>,
+    order: VecDeque<RenderGlyphParams>,
+    bytes: usize,
+    fonts_generation: u64,
+}
+
+impl PrerasterCache {
+    fn sync_generation(&mut self) {
+        let generation = FONTS_GENERATION.load(Ordering::Relaxed);
+        if generation != self.fonts_generation {
+            self.entries.clear();
+            self.order.clear();
+            self.bytes = 0;
+            self.fonts_generation = generation;
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&mut self, params: &RenderGlyphParams) -> bool {
+        self.sync_generation();
+        self.entries.contains_key(params)
+    }
+
+    fn insert(
+        &mut self,
+        params: RenderGlyphParams,
+        bounds: Bounds<DevicePixels>,
+        bitmap: Option<Vec<u8>>,
+    ) {
+        self.sync_generation();
+        if self.entries.contains_key(&params) {
+            return;
+        }
+        let add_bytes = bitmap.as_ref().map_or(0, Vec::len);
+        if add_bytes > PRERASTER_MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= PRERASTER_MAX_ENTRIES
+            || self.bytes + add_bytes > PRERASTER_MAX_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, old_bitmap)) = self.entries.remove(&oldest) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(old_bitmap.as_ref().map_or(0, Vec::len));
+            }
+        }
+        self.bytes += add_bytes;
+        self.order.push_back(params.clone());
+        self.entries.insert(params, (bounds, bitmap));
+    }
+
+    fn take(
+        &mut self,
+        params: &RenderGlyphParams,
+    ) -> Option<(Bounds<DevicePixels>, Option<Vec<u8>>)> {
+        self.sync_generation();
+        let entry = self.entries.remove(params)?;
+        self.bytes = self
+            .bytes
+            .saturating_sub(entry.1.as_ref().map_or(0, Vec::len));
+        // Trim stale order entries lazily when the queue grows well past live entries.
+        if self.order.len() > PRERASTER_MAX_ENTRIES * 2 {
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+        Some(entry)
+    }
+}
+
+impl LineShaping {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn recent_mem_stats(&self) -> (usize, usize) {
+        self.recent.lock().mem_stats()
+    }
+
+    pub(crate) fn retain_not_prerastered(&self, candidates: &mut Vec<RenderGlyphParams>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let mut cache = self.preraster.lock();
+        cache.sync_generation();
+        candidates.retain(|params| !cache.entries.contains_key(params));
+    }
+
+    pub(crate) fn insert_prerastered_batch(
+        &self,
+        batch: Vec<(RenderGlyphParams, Bounds<DevicePixels>, Option<Vec<u8>>)>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut cache = self.preraster.lock();
+        for (params, bounds, bitmap) in batch {
+            cache.insert(params, bounds, bitmap);
+        }
+    }
+
+    pub(crate) fn take_prerastered(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Option<(Bounds<DevicePixels>, Option<Vec<u8>>)> {
+        self.preraster.lock().take(params)
+    }
+}
+
+/// marklore: thread-safe handle to pre-shape lines off the UI thread into
+/// [`RecentShapes`], using the platform text system without a second cache.
+#[derive(Clone)]
+pub struct BackgroundTextShaper {
+    text_system: Arc<crate::TextSystem>,
+    shaping: Arc<LineShaping>,
+}
+
+impl BackgroundTextShaper {
+    pub(crate) fn new(text_system: Arc<crate::TextSystem>, shaping: Arc<LineShaping>) -> Self {
+        Self {
+            text_system,
+            shaping,
+        }
+    }
+
+    /// Shapes `text` with `runs` at `font_size` on a background thread and
+    /// stores the result in [`RecentShapes`] if not already cached.
+    pub fn preshape_line(&self, text: &str, font_size: Pixels, runs: &[TextRun]) {
+        if text.is_empty() || runs.is_empty() {
+            return;
+        }
+        let mut font_runs = Vec::with_capacity(runs.len());
+        crate::text_system::collect_font_runs(
+            |font| self.text_system.resolve_font(font),
+            runs,
+            &mut font_runs,
+        );
+        if font_runs.is_empty() {
+            return;
+        }
+        let hash = RecentShapes::hash(text, font_size, &font_runs);
+        if self
+            .shaping
+            .recent
+            .lock()
+            .contains(hash, text, font_size, &font_runs)
+        {
+            return;
+        }
+        let layout = self
+            .text_system
+            .platform_text_system
+            .layout_line(text, font_size, &font_runs);
+        self.shaping
+            .recent
+            .lock()
+            .insert(hash, text, font_size, &font_runs, layout);
+    }
+
+    /// marklore: shapes `text` with `runs` at `font_size` into [`RecentShapes`]
+    /// and pre-rasterizes any uncached glyphs into [`PrerasterCache`] off the
+    /// UI thread so first-time paint frames avoid DirectWrite stalls.
+    pub fn preshape_and_preraster_line(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[TextRun],
+        scale_factor: f32,
+        subpixel_override: Option<bool>,
+        cancelled: &impl Fn() -> bool,
+    ) {
+        if text.is_empty() || runs.is_empty() || cancelled() {
+            return;
+        }
+        let mut font_runs = Vec::with_capacity(runs.len());
+        crate::text_system::collect_font_runs(
+            |font| self.text_system.resolve_font(font),
+            runs,
+            &mut font_runs,
+        );
+        if font_runs.is_empty() {
+            return;
+        }
+        let hash = RecentShapes::hash(text, font_size, &font_runs);
+        let layout = if let Some(cached) =
+            self.shaping
+                .recent
+                .lock()
+                .get(hash, text, font_size, &font_runs)
+        {
+            cached
+        } else {
+            let layout = self
+                .text_system
+                .platform_text_system
+                .layout_line(text, font_size, &font_runs);
+            self.shaping
+                .recent
+                .lock()
+                .insert(hash, text, font_size, &font_runs, copy_layout(&layout));
+            layout
+        };
+
+        let dilation = self.text_system.glyph_dilation_for_color(runs[0].color);
+        let mut seen = FxHashSet::default();
+        let mut candidates = Vec::new();
+        for run in &layout.runs {
+            let font_id = run.font_id;
+            let subpixel_rendering = subpixel_override.unwrap_or_else(|| {
+                self.text_system.recommended_rendering_mode_for_scale(
+                    font_id,
+                    font_size,
+                    scale_factor,
+                ) == TextRenderingMode::Subpixel
+            });
+            for glyph in &run.glyphs {
+                if glyph.is_emoji {
+                    continue;
+                }
+                let (_, natural_variant) = crate::fast::glyphs::quantize_origin(Point::new(
+                    crate::ScaledPixels(glyph.position.x.0 * scale_factor),
+                    crate::ScaledPixels(0.0),
+                ));
+                if glyph.id.0 < 256 {
+                    for variant_x in 0..crate::SUBPIXEL_VARIANTS_X {
+                        if seen.insert((font_id, glyph.id, variant_x)) {
+                            candidates.push(RenderGlyphParams {
+                                font_id,
+                                glyph_id: glyph.id,
+                                font_size,
+                                subpixel_variant: Point::new(variant_x, 0),
+                                scale_factor,
+                                is_emoji: false,
+                                subpixel_rendering,
+                                dilation,
+                            });
+                        }
+                    }
+                } else {
+                    for variant_x in [0u8, natural_variant.x] {
+                        if seen.insert((font_id, glyph.id, variant_x)) {
+                            candidates.push(RenderGlyphParams {
+                                font_id,
+                                glyph_id: glyph.id,
+                                font_size,
+                                subpixel_variant: Point::new(variant_x, 0),
+                                scale_factor,
+                                is_emoji: false,
+                                subpixel_rendering,
+                                dilation,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() || cancelled() {
+            return;
+        }
+        self.text_system
+            .retain_uncached_raster_bounds(&mut candidates);
+        if candidates.is_empty() || cancelled() {
+            return;
+        }
+        self.shaping.retain_not_prerastered(&mut candidates);
+        if candidates.is_empty() || cancelled() {
+            return;
+        }
+        let mut results = Vec::with_capacity(candidates.len());
+        for params in candidates {
+            if cancelled() {
+                break;
+            }
+            if let Ok((bounds, bytes)) = self
+                .text_system
+                .platform_text_system
+                .rasterize_glyph_with_bounds(&params)
+            {
+                results.push((params, bounds, bytes));
+            }
+        }
+        self.shaping.insert_prerastered_batch(results);
     }
 }
 
@@ -1300,6 +1644,44 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    #[test]
+    fn preraster_cache_caps_bytes_and_consumes_on_take() {
+        use super::{PRERASTER_MAX_BYTES, PrerasterCache};
+        use crate::{Bounds, DevicePixels, FontId, GlyphId, Point, RenderGlyphParams, Size};
+
+        let mut cache = PrerasterCache::default();
+        let make_params = |id: u32| RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(id),
+            font_size: px(16.),
+            subpixel_variant: Point::new(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        };
+        let bounds = Bounds::new(
+            Point::new(DevicePixels(0), DevicePixels(0)),
+            Size::new(DevicePixels(16), DevicePixels(16)),
+        );
+        // Insert enough 512 KiB entries to force FIFO eviction past PRERASTER_MAX_BYTES.
+        let chunk = 512 * 1024;
+        let total = (PRERASTER_MAX_BYTES / chunk) + 2;
+        for i in 0..total as u32 {
+            cache.insert(make_params(i), bounds, Some(vec![7u8; chunk]));
+        }
+        assert!(cache.bytes <= PRERASTER_MAX_BYTES);
+        assert!(!cache.contains(&make_params(0)));
+        assert!(!cache.contains(&make_params(1)));
+        let last = make_params((total - 1) as u32);
+        assert!(cache.contains(&last));
+        let bytes_before = cache.bytes;
+        let taken = cache.take(&last);
+        assert!(taken.is_some());
+        assert_eq!(cache.bytes, bytes_before - chunk);
+        assert!(cache.take(&last).is_none());
     }
 }
 
